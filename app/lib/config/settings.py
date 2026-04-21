@@ -1,0 +1,42 @@
+from functools import lru_cache
+import os
+from typing import Literal, Optional
+from pydantic_settings import BaseSettings
+from pydantic_settings.main import SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    # 项目基础配置
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    env: Literal["dev", "prod"] = "dev"
+
+    # postgres数据库相关配置
+    sqlalchemy_database_uri: str = (
+        "postgresql+asyncpg://postgres:postgres@localhost:5432/postgres"
+    )
+    alembic_database_uri: str = (
+        "postgresql+psycopg2://postgres:postgres@localhost:5432/automation"
+    )
+
+    # redis缓存相关配置
+    redis_host: str = "localhost"
+    redis_port: int = 6379
+    redis_db: int = 0
+    redis_password: Optional[str] = None
+
+    # 用户认证相关配置
+    token_algorithm: str = "HS256"
+    token_secret_key: str = "dev-secret-key-change-in-production"
+    token_expire_minutes: int = 30
+
+    model_config = SettingsConfigDict(
+        env_file=os.getenv("ENV_FILE", ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+
+@lru_cache()
+def get_settings():
+    """获取当前项目的配置信息，并对内容进行缓存，避免重复读取"""
+    return Settings()

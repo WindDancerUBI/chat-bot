@@ -1,16 +1,14 @@
 from contextlib import asynccontextmanager
 import logging
 from fastapi import FastAPI
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
-import os
 import asyncio
 from fastapi.middleware.cors import CORSMiddleware
 from app.lib.config.settings import get_settings
 from app.lib.handler.exception_handler import register_exception_handler
 from app.lib.logger.setup_logger import setup_logger
 from app.lib.storage.postgres import get_postgres
-from app.router.router import openapi_tags, router
+from app.lib.storage.redis import get_redis
+from app.router.router import openapi_tags, api_router
 
 # 加载配置信息
 settings = get_settings()
@@ -28,8 +26,9 @@ async def lifespan(app: FastAPI):
 
     logger.info("项目正在初始化")
 
-    # TODO: 初始化Redis/Postgres客户端
+    # 初始化Redis/Postgres客户端
     await get_postgres().init()
+    await get_redis().init()
 
     try:
         # lifespan分界点
@@ -44,8 +43,10 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.error(f"Agent服务关闭期间出现错误: {str(e)}")
 
-        # TODO: 关闭其他应用
+        # 关闭其他应用
         await get_postgres().shutdown()
+        await get_redis().shutdown()
+
         logger.info("项目应用关闭成功")
 
 
@@ -76,7 +77,7 @@ app.add_middleware(
 # frontend_dist_dir = os.path.join(os.path.dirname(__file__), "../static")
 # app.mount("/static", StaticFiles(directory=frontend_dist_dir), name="static")
 
-app.include_router(router)
+app.include_router(api_router)
 register_exception_handler(app)
 
 

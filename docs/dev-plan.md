@@ -77,14 +77,22 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
   # preview_url, preview_expires_at
   # last_active_at, created_at, updated_at
   ```
+- [ ] `app/model/message_event_model.py`  **新增（方案 B）**
 
-- [ ] 在 `app/model/__init__.py` 中导出所有新 Model
+  ```python
+  # 字段：id, message_id(FK, cascade delete)
+  # event_type(TEXT)  —— plan_created / tool_called / step_completed ...
+  # event_data(JSONB) —— 完整事件 JSON，与 SSE 推送内容一致
+  # sequence(Integer) —— 事件顺序，单调递增
+  # created_at
+  ```
+- [ ] 在 `app/model/__init__.py` 中导出所有新 Model（含 `MessageEventModel`）
 
 #### 1.2 生成 Alembic 迁移
 
 ```bash
 # 生成迁移文件
-uv run alembic revision --autogenerate -m "add_conversations_messages_attachments_sandbox"
+uv run alembic revision --autogenerate -m "add_conversations_messages_attachments_sandbox_events"
 
 # 检查生成的迁移文件，确认无误后执行
 uv run alembic upgrade head
@@ -94,6 +102,7 @@ uv run alembic upgrade head
 - `message_model.py` 中 `plan_steps` / `tool_calls` 用 `JSONB` 类型
 - `conversation_model.py` 中 `user_id` 需要 FK → `users.id`
 - `attachment_model.py` 中 `message_id` 为可空 FK（沙箱快照不绑定消息）
+- `message_event_model.py` 中 `message_id` 需要 `ON DELETE CASCADE`，确保消息删除后事件同步清除
 
 ---
 
@@ -352,22 +361,29 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
   ```
   run_workflow(conversation_id, user_id, message, attachment_ids, event_queue)
     ├── 1. 校验用户 LLM 配置是否存在
-    ├── 2. 查询附件信息（attachment_ids → AttachmentModel 列表）
-    ├── 3. 更新 conversation.status = "running"
-    ├── 4. 创建 message 记录（role=user + 新 assistant 消息占位）
-    ├── 5. 获取/恢复沙箱（SandboxSessionManager.get_or_create_sandbox）
-    ├── 6. 加载历史消息（用于跨消息上下文）
-    ├── 7. 构建 AgentState，调用 workflow.ainvoke()
-    ├── 8. 工作流结束后：
+    ├── 2. Redis SETNX 加会话运行锁（高效防重入）
+    ├── 3. 查询附件信息（attachment_ids → AttachmentModel 列表）
+    ├── 4. 更新 conversation.status = "running"
+    ├── 5. 创建 message 记录（role=user + 新 assistant 消息占位）
+    ├── 6. 获取/恢复沙箱（SandboxSessionManager.get_or_create_sandbox）
+    ├── 7. 加载历史消息（用于跨消息上下文）
+    ├── 8. 构建 AgentState，调用 workflow.ainvoke()
+    ├── 9. 工作流结束后：
     │   ├── 保存沙箱快照（save_snapshot）
     │   ├── 将沙箱产物文件记录到 attachments 表
     │   ├── 推送 attachments_uploaded 事件
-    │   ├── 更新 message 记录（content=final_answer, plan_steps, tool_calls, status=completed）
+    │   ├── 更新 message 记录（content=final_answer, status=completed）
     │   └── 更新 conversation.status = "completed"
-    └── 9. 异常处理：推送 error 事件，更新状态为 "error"
+    ├── 10. 异常处理：推送 error 事件，更新状态为 "error"
+    └── 11. finally：释放 Redis 会话运行锁
+  
+  persist_event(message_id, event, sequence)  # 新增方法
+    ├── INSERT INTO message_events (message_id, event_type, event_data, sequence)
+    └── LPUSH message:{message_id}:events <event_json>
+          LTRIM message:{message_id}:events 0 199  (保留最近 200 条)
   ```
 
-  依赖注入：`get_chat_service(db, sandbox_manager, upload_service, ...)`
+  依赖注入：`get_chat_service(db, sandbox_manager, upload_service, redis_client, ...)`
 
 #### 5.2 Chat 路由（SSE）
 
@@ -376,6 +392,7 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
   ```
   POST /api/conversations/new/messages       # 自动创建会话 + 发消息
   POST /api/conversations/{id}/messages      # 向已有会话发消息
+  GET  /api/conversations/{id}/messages/{msg_id}/events  # 历史事件回放接口
   ```
 
   核心实现：
@@ -384,9 +401,12 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
       queue = asyncio.Queue()
       # 后台运行工作流
       task = asyncio.create_task(chat_service.run_workflow(..., event_queue=queue))
-      # 从 queue 取事件 → SSE 格式输出
+      # 从 queue 取事件 → SSE 格式输出 + 异步持久化
+      sequence = 0
       while True:
           event = await asyncio.wait_for(queue.get(), timeout=120)
+          sequence += 1
+          asyncio.create_task(chat_service.persist_event(message_id, event, sequence))
           yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
           if event["type"] in ("completed", "error"):
               break
@@ -394,7 +414,7 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
   return StreamingResponse(event_generator(), media_type="text/event-stream", ...)
   ```
 
-  **防重复请求**：发消息前检查 `conversation.status != "running"`，否则返回 HTTP 409。
+  **防重复请求**：发消息前执行 `Redis SETNX conversation:{id}:lock`，已加锁则返回 HTTP 409。
 
 - [ ] 在 `app/router/router.py` 中注册 `chat_router`
 

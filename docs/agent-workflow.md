@@ -46,10 +46,14 @@ class AgentState(TypedDict):
     sandbox_id: str | None       # 当前 E2B sandbox ID
 
     # 输出
+    preview_urls: list[str]      # 本轮执行产生的所有预览 URL（累积）
     final_answer: str | None     # 最终答案
 
     # 流式推送回调
-    event_queue: object          # asyncio.Queue，用于向 SSE 推送事件
+    event_queue: object          # asyncio.Queue
+                                 # 每个事件推入后由 ChatService 双通道处理：
+                                 # 1) yield 给 StreamingResponse（SSE 推送）
+                                 # 2) INSERT INTO message_events + LPUSH Redis（持久化）
 ```
 
 ---
@@ -173,6 +177,10 @@ async def plan_node(state: AgentState, config: RunnableConfig) -> dict:
 #### Execute Node（ReAct 执行节点）
 
 **职责**：取当前步骤，用 ReAct 模式调用工具执行，将结果写回 state。
+
+> **事件双通道写入**：节点内所有 `event_queue.put()` 调用由 ChatService 统一拦截处理：
+> - SSE `yield`：实时推送给前端
+> - `persist_event()`：异步写入 `message_events` 表 + Redis List（不阻塞当前节点执行）
 
 ```python
 # app/agent/nodes/execute_node.py

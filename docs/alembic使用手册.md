@@ -47,7 +47,7 @@ class UserModel(Base):
         UUID(as_uuid=True),
         nullable=False,
         primary_key=True,
-        default=uuid.uuid4,
+        default=uuid.uuid7,
         index=True,
         comment="用户ID",
     )

@@ -255,7 +255,7 @@ class UploadService:
 
         # 防止路径穿越，清理文件名
         safe_name = _sanitize_filename(file_name)
-        key = f"uploads/{user_id}/{conversation_id}/{uuid.uuid4()}_{safe_name}"
+        key = f"uploads/{user_id}/{conversation_id}/{uuid.uuid7()}_{safe_name}"
 
         url = await self._storage.upload(
             key=key,

@@ -380,7 +380,66 @@ Plan Agent 阶段
 
 ---
 
-## 5. 前端实现参考
+## 5. 事件持久化与历史回放（方案 B）
+
+### 5.1 设计思路
+
+SSE 事件流是一次性的：连接断开后事件消失，历史消息无法重现完整执行过程。  
+为此在 `message_events` 表中同步持久化每条事件，支持：
+
+- 前端断线重连后从 Redis 缓存快速补齐未收到的事件
+- 查看历史消息时通过 REST 接口完整回放执行过程
+
+### 5.2 双通道写入流程
+
+```
+Agent 工作流产生事件
+         │
+         ▼
+   asyncio.Queue
+    ├─────────────────────────────────────────────────────────┐
+    ▼                                                         ▼
+SSE 推送（yield 给 StreamingResponse）          DB 写入 + Redis 缓存
+                                                  ├── INSERT INTO message_events
+                                                  │     (message_id, event_type,
+                                                  │      event_data, sequence)
+                                                  └── LPUSH message:{id}:events <json>
+                                                        (LTRIM 保留最近 200 条)
+```
+
+**sequence** 字段从 1 开始单调递增，由 ChatService 内部计数器维护，确保顺序正确。  
+写入 DB 采用 `asyncio.create_task` 异步不阻塞 SSE 推送。
+
+### 5.3 历史事件回放接口
+
+```http
+GET /api/conversations/{conversation_id}/messages/{message_id}/events
+Authorization: Bearer <jwt_token>
+
+响应 200：
+{
+  "message_id": "uuid-string",
+  "events": [
+    { "sequence": 1, "event_type": "connected", "event_data": {...}, "created_at": "..." },
+    { "sequence": 2, "event_type": "thinking",  "event_data": {...}, "created_at": "..." },
+    ...
+  ]
+}
+```
+
+前端在渲染历史消息详情时，直接调用该接口获取完整事件序列，按 `sequence` 升序回放，即可还原执行过程的每一步。
+
+### 5.4 断线重连机制
+
+前端断线重连时的优先级顺序：
+
+1. **Redis 缓存**（`message:{id}:events` List）：最近 200 条，响应最快
+2. **DB 查询**（`message_events` 表）：完整历史，Redis Miss 时降级使用
+3. **`completed`/`error` 事件已存在**：直接渲染已完成状态，无需重建流
+
+---
+
+## 6. 前端实现参考
 
 ```typescript
 // 订阅 SSE 事件流
@@ -449,7 +508,7 @@ function handleEvent(event: SSEEvent) {
 
 ---
 
-## 6. FastAPI SSE 实现骨架
+## 7. FastAPI SSE 实现骨架
 
 ```python
 # app/router/chat_router.py
@@ -483,9 +542,15 @@ async def send_message(
             )
         )
 
-        # 从 queue 中取事件并推送
+        # 从 queue 中取事件，双通道：SSE 推送 + DB/Redis 异步持久化
+        sequence = 0
         while True:
             event = await queue.get()
+            sequence += 1
+            # 异步写入 DB 和 Redis，不阻塞 SSE 推送
+            asyncio.create_task(
+                chat_service.persist_event(message_id, event, sequence)
+            )
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
             if event["type"] in ("completed", "error"):
                 break

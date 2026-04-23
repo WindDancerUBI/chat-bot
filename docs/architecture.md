@@ -65,7 +65,7 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 | Agent 编排 | LangGraph | 状态机 + 工作流管理 |
 | LLM 集成 | LangChain | 统一 LLM 接口 |
 | 数据库 | PostgreSQL + SQLAlchemy | 持久化存储 |
-| 缓存/队列 | Redis | 会话状态、任务锁 |
+| 缓存 | Redis | 三个明确用途：① 会话运行锁（防重复请求）② SSE 断线重连事件缓存 ③ 预览沙箱心跳续期 |
 | 沙箱 | E2B (e2b.dev) | 代码执行、文件操作、浏览器预览 |
 | 文件存储 | 腾讯 COS / 阿里 OSS | 附件 + 沙箱产物 |
 | 实时推送 | SSE (Server-Sent Events) | 工作流事件流 |
@@ -88,8 +88,15 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 
 ### 4.3 SSE 事件流模块
 - 每个 Agent 节点、工具调用、步骤变化均生成标准化 SSE 事件
-- 前端通过 EventSource 订阅，实时渲染执行过程
+- **双通道写入**：每个事件同时推送给前端（SSE）并写入 `message_events` 表（持久化）
+- 前端断线重连或查看历史时，通过 `GET /api/messages/{id}/events` 接口回放全部事件
+- Redis 缓存最近 100 条事件（`message:{id}:events` List），加速重连时的事件回放
 - 详见：[sse-events.md](./sse-events.md)
+
+### 4.6 Redis 用途说明
+- **会话运行锁**：`SETNX conversation:{id}:lock 1 EX 3600`，防止同一会话重复发消息（替代查询 DB status 的方式，响应更快）
+- **SSE 断线重连缓存**：`LPUSH message:{id}:events <event_json>`，缓存最近执行的事件，前端短暂断线重连时可从 Redis 快速获取，避免查 DB
+- **预览沙箱心跳**：`SET sandbox:preview:{conversation_id} {sandbox_id} EX 600`，每次心跳续期，过期自动清理，无需定时任务
 
 ### 4.4 沙箱模块
 - 使用 E2B 云沙箱，支持 Python / Node.js / Shell / 文件操作 / 浏览器
@@ -151,14 +158,27 @@ CREATE TABLE attachments (
 
 -- 沙箱会话表（跟踪沙箱状态与产物）
 CREATE TABLE sandbox_sessions (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    conversation_id UUID NOT NULL REFERENCES conversations(id) UNIQUE,
-    sandbox_id      TEXT,                       -- 当前活跃 E2B sandbox ID
-    snapshot_url    TEXT,                       -- 最新沙箱快照归档 URL (COS/OSS)
-    snapshot_key    TEXT,                       -- 快照对象 Key
-    last_active_at  TIMESTAMPTZ,
-    created_at      TIMESTAMPTZ DEFAULT NOW(),
-    updated_at      TIMESTAMPTZ DEFAULT NOW()
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    conversation_id     UUID NOT NULL REFERENCES conversations(id) UNIQUE,
+    sandbox_id          TEXT,                       -- 当前活跃 E2B sandbox ID
+    snapshot_url        TEXT,                       -- 最新沙箱快照归档 URL (COS/OSS)
+    snapshot_key        TEXT,                       -- 快照对象 Key
+    preview_sandbox_id  TEXT,                       -- 正在预览的长驻 sandbox ID
+    preview_url         TEXT,                       -- 当前有效预览 URL
+    preview_expires_at  TIMESTAMPTZ,                -- 预览沙箱过期时间
+    last_active_at      TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 消息事件表（执行过程中每个 SSE 事件实时入库，支持历史回放）
+CREATE TABLE message_events (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    message_id  UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    event_type  TEXT NOT NULL,                  -- plan_created / tool_called / step_completed ...
+    event_data  JSONB NOT NULL,                 -- 完整事件 JSON（与 SSE 推送内容一致）
+    sequence    INTEGER NOT NULL,               -- 事件顺序（从 1 开始，单调递增）
+    created_at  TIMESTAMPTZ DEFAULT NOW()
 );
 ```
 
@@ -175,6 +195,7 @@ app/
 │   ├── config_model.py
 │   ├── conversation_model.py       # 新增：会话模型
 │   ├── message_model.py            # 新增：消息模型
+│   ├── message_event_model.py      # 新增：消息事件模型（SSE 事件持久化）
 │   ├── attachment_model.py         # 新增：附件模型
 │   └── sandbox_session_model.py    # 新增：沙箱会话模型
 ├── schema/

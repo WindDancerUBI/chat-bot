@@ -130,7 +130,7 @@ class COSStorage(ObjectStorage):
 ```python
 # app/storage/oss_storage.py
 
-import oss2
+import alibabacloud_oss_v2 as oss2
 from oss2.credentials import StaticCredentialsProvider
 from app.storage.base import ObjectStorage
 import asyncio

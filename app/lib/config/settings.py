@@ -29,6 +29,22 @@ class Settings(BaseSettings):
     token_secret_key: str = "dev-secret-key-change-in-production"
     token_expire_minutes: int = 30
 
+    # 对象存储配置
+    storage_type: Literal["cos", "oss"] = "cos"
+
+    # 腾讯 COS
+    cos_secret_id: str = ""
+    cos_secret_key: str = ""
+    cos_region: str = "ap-shanghai"
+    cos_bucket: str = ""
+    cos_scheme: Literal["http", "https"] = "https"
+
+    # 阿里 OSS
+    oss_access_key_id: str = ""
+    oss_access_key_secret: str = ""
+    oss_endpoint: str = "oss-cn-shanghai.aliyuncs.com"
+    oss_bucket: str = ""
+
     model_config = SettingsConfigDict(
         env_file=os.getenv("ENV_FILE", ".env"),
         env_file_encoding="utf-8",

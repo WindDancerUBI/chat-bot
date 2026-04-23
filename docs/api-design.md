@@ -201,29 +201,45 @@ data: {"type": "completed", "final_answer": "...", "duration_ms": 45230}
 
 ### POST `/api/upload`
 
-上传用户附件，返回 attachment ID 供发消息时引用。
+上传一个或多个用户附件，返回 attachment ID 列表供发消息时引用。
 
 ```
 // 请求（multipart/form-data）
 Content-Type: multipart/form-data
 Authorization: Bearer <jwt_token>
 
+Query params:
+- conversation_id: UUID（必填，关联到哪个会话）
+
 Form fields:
-- file: 文件内容（binary）
-- conversation_id: UUID（可选，关联到哪个会话）
+- files: 文件内容（binary，可重复多次，最多 10 个）
 
 // 限制：
+// - 每次最多 10 个文件
 // - 单文件最大 50MB
 // - 不允许 .exe / .sh / .bat 等可执行文件
 
-// 响应 201
+// 响应 200
 {
-  "id": "att-uuid",
-  "file_name": "data.csv",
-  "file_size": 102400,
-  "mime_type": "text/csv",
-  "url": "https://cos.../uploads/user-id/conv-id/uuid_data.csv",
-  "created_at": "2026-04-23T10:00:00Z"
+  "data": [
+    {
+      "id": "att-uuid-1",
+      "file_name": "data.csv",
+      "file_size": 102400,
+      "mime_type": "text/csv",
+      "storage_url": "https://cos.../uploads/user-id/conv-id/uuid_data.csv",
+      "created_at": "2026-04-23T10:00:00Z"
+    },
+    {
+      "id": "att-uuid-2",
+      "file_name": "report.pdf",
+      "file_size": 204800,
+      "mime_type": "application/pdf",
+      "storage_url": "https://cos.../uploads/user-id/conv-id/uuid_report.pdf",
+      "created_at": "2026-04-23T10:00:01Z"
+    }
+  ],
+  "msg": "上传成功，共 2 个文件"
 }
 ```
 

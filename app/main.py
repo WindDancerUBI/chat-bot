@@ -1,7 +1,9 @@
 from contextlib import asynccontextmanager
 import logging
+from typing import Any
 from fastapi import FastAPI
 import asyncio
+from fastapi.openapi.utils import get_openapi
 from fastapi.middleware.cors import CORSMiddleware
 from app.lib.config.settings import get_settings
 from app.lib.handler.exception_handler import register_exception_handler
@@ -79,6 +81,58 @@ app.add_middleware(
 
 app.include_router(api_router)
 register_exception_handler(app)
+
+
+def _patch_upload_files_schema(openapi_schema: dict[str, Any]) -> None:
+    upload_post = openapi_schema.get("paths", {}).get("/api/upload", {}).get("post", {})
+    request_schema = (
+        upload_post.get("requestBody", {})
+        .get("content", {})
+        .get("multipart/form-data", {})
+        .get("schema", {})
+    )
+    schema_ref = request_schema.get("$ref")
+    if not isinstance(schema_ref, str):
+        return
+
+    schema_name = schema_ref.rsplit("/", maxsplit=1)[-1]
+    body_schema = openapi_schema.get("components", {}).get("schemas", {}).get(schema_name)
+    if not isinstance(body_schema, dict):
+        return
+
+    files_schema = body_schema.get("properties", {}).get("files")
+    if not isinstance(files_schema, dict):
+        return
+
+    items_schema = files_schema.get("items")
+    if not isinstance(items_schema, dict):
+        return
+
+    # Swagger UI 对数组文件字段的 contentMediaType 支持不完整，这里兼容为 format=binary。
+    if items_schema.get("contentMediaType") == "application/octet-stream":
+        items_schema.pop("contentMediaType", None)
+        items_schema["type"] = "string"
+        items_schema["format"] = "binary"
+
+
+def custom_openapi() -> dict[str, Any]:
+    if app.openapi_schema is not None:
+        return app.openapi_schema
+
+    openapi_schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        openapi_version=app.openapi_version,
+        description=app.description,
+        routes=app.routes,
+        tags=app.openapi_tags,
+    )
+    _patch_upload_files_schema(openapi_schema)
+    app.openapi_schema = openapi_schema
+    return app.openapi_schema
+
+
+app.openapi = custom_openapi
 
 
 # 处理根路径请求，返回 index.html

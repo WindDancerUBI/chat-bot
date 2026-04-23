@@ -2,17 +2,17 @@
 
 ## 当前状态（已完成基础设施）
 
-| 模块 | 状态 | 说明 |
-|------|------|------|
-| FastAPI 框架 + 生命周期 | ✅ 完成 | `app/main.py` |
-| PostgreSQL + Redis 连接 | ✅ 完成 | `app/lib/storage/` |
-| 统一异常处理 + 响应格式 | ✅ 完成 | `app/lib/handler/` |
-| 日志系统 | ✅ 完成 | `app/lib/logger/` |
-| 用户注册 / 登录 / JWT 认证 | ✅ 完成 | `app/router/user_router.py` |
-| LLM 配置 CRUD | ✅ 完成 | `app/router/config_router.py` |
-| Agent 配置 CRUD | ✅ 完成 | `app/router/config_router.py` |
-| Alembic 迁移体系 | ✅ 完成 | `alembic/` |
-| Settings 配置加载 | ✅ 完成 | `app/lib/config/settings.py` |
+| 模块                       | 状态    | 说明                            |
+| -------------------------- | ------- | ------------------------------- |
+| FastAPI 框架 + 生命周期    | ✅ 完成 | `app/main.py`                 |
+| PostgreSQL + Redis 连接    | ✅ 完成 | `app/lib/storage/`            |
+| 统一异常处理 + 响应格式    | ✅ 完成 | `app/lib/handler/`            |
+| 日志系统                   | ✅ 完成 | `app/lib/logger/`             |
+| 用户注册 / 登录 / JWT 认证 | ✅ 完成 | `app/router/user_router.py`   |
+| LLM 配置 CRUD              | ✅ 完成 | `app/router/config_router.py` |
+| Agent 配置 CRUD            | ✅ 完成 | `app/router/config_router.py` |
+| Alembic 迁移体系           | ✅ 完成 | `alembic/`                    |
+| Settings 配置加载          | ✅ 完成 | `app/lib/config/settings.py`  |
 
 ---
 
@@ -40,14 +40,13 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
 
 #### 1.1 新增 SQLAlchemy Model
 
-- [ ] `app/model/conversation_model.py`
+- [X] `app/model/conversation_model.py`
 
   ```python
   # 字段：id, user_id, title, status(idle/running/completed/error)
   # created_at, updated_at
   ```
-
-- [ ] `app/model/message_model.py`
+- [X] `app/model/message_model.py`
 
   ```python
   # 字段：id, conversation_id, role(user/assistant), content(Text)
@@ -56,8 +55,7 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
   # preview_urls(JSONB, 存储本次执行产生的预览URL列表)
   # created_at, updated_at
   ```
-
-- [ ] `app/model/attachment_model.py`
+- [X] `app/model/attachment_model.py`
 
   ```python
   # 字段：id, conversation_id, message_id(nullable)
@@ -66,8 +64,7 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
   # source(upload/sandbox)
   # created_at
   ```
-
-- [ ] `app/model/sandbox_session_model.py`
+- [X] `app/model/sandbox_session_model.py`
 
   ```python
   # 字段：id, conversation_id(unique)
@@ -77,7 +74,7 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
   # preview_url, preview_expires_at
   # last_active_at, created_at, updated_at
   ```
-- [ ] `app/model/message_event_model.py`  **新增（方案 B）**
+- [X] `app/model/message_event_model.py`  **新增（方案 B）**
 
   ```python
   # 字段：id, message_id(FK, cascade delete)
@@ -86,7 +83,7 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
   # sequence(Integer) —— 事件顺序，单调递增
   # created_at
   ```
-- [ ] 在 `app/model/__init__.py` 中导出所有新 Model（含 `MessageEventModel`）
+- [X] 在 `app/model/__init__.py` 中导出所有新 Model（含 `MessageEventModel`）
 
 #### 1.2 生成 Alembic 迁移
 
@@ -99,6 +96,7 @@ uv run alembic upgrade head
 ```
 
 **注意事项**：
+
 - `message_model.py` 中 `plan_steps` / `tool_calls` 用 `JSONB` 类型
 - `conversation_model.py` 中 `user_id` 需要 FK → `users.id`
 - `attachment_model.py` 中 `message_id` 为可空 FK（沙箱快照不绑定消息）
@@ -143,6 +141,7 @@ oss_bucket: str = ""
 - [ ] `app/storage/oss_storage.py` — 阿里 OSS 实现
 
 **注意事项**：
+
 - COS/OSS SDK 均为同步库，需用 `asyncio.get_event_loop().run_in_executor(None, ...)` 包装为异步
 - `upload()` 方法返回完整的公共访问 URL（公有读桶）
 - 文件名必须通过 `_sanitize_filename()` 清理，防止路径穿越
@@ -160,15 +159,15 @@ oss_bucket: str = ""
 - [ ] `app/router/upload_router.py`
 
   ```
-  POST /api/upload
+  POST /api/upload?conversation_id=<uuid>
+    - 支持多文件：Form 字段 files 可重复，每次最多 10 个
     - 限制：单文件最大 50MB
     - 校验：拒绝 .exe/.sh/.bat 等可执行文件
-    - 返回：AttachmentSchema（含 id, url, file_name 等）
+    - 返回：list[AttachmentUploadResponseSchema]
 
-  GET /api/attachments/{attachment_id}
+  GET /api/upload/{attachment_id}
     - 返回：附件详情 + 预签名下载 URL（有效期 1 小时）
   ```
-
 - [ ] 在 `app/router/router.py` 中注册 `upload_router`
 
 #### 2.5 新增 Schema
@@ -244,10 +243,10 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
       --app --src-dir --import-alias "@/*" --yes \
       && npm install
   ```
-
 - [ ] 执行 `e2b template build` 注册模板，记录 template ID 到 `.env`
 
 **注意事项**：
+
 - E2B API Key 必须在 Settings 中配置，启动时检查非空
 - 预览沙箱（`preview_sandbox_id`）与执行沙箱分开管理
 - 快照打包命令需排除 `node_modules`（避免包过大）：`tar --exclude='*/node_modules' -czf ...`
@@ -287,25 +286,25 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 - [ ] `app/agent/tools/__init__.py`
 - [ ] `app/agent/tools/sandbox_tools.py` — 沙箱工具集
 
-  | 工具 | 说明 |
-  |------|------|
-  | `run_python` | Jupyter 内核执行 Python |
-  | `run_nodejs` | Shell 执行 node -e |
-  | `run_shell` | 通用 Shell 命令 |
-  | `write_file` | 写入文件到沙箱 |
-  | `read_sandbox_file` | 读取沙箱文件 |
-  | `list_sandbox_files` | 列出目录 |
-  | `start_preview_server` | 启动服务 + 返回预览 URL |
-  | `install_python_packages` | `pip install` |
-  | `install_node_packages` | `npm install` |
+  | 工具                        | 说明                    |
+  | --------------------------- | ----------------------- |
+  | `run_python`              | Jupyter 内核执行 Python |
+  | `run_nodejs`              | Shell 执行 node -e      |
+  | `run_shell`               | 通用 Shell 命令         |
+  | `write_file`              | 写入文件到沙箱          |
+  | `read_sandbox_file`       | 读取沙箱文件            |
+  | `list_sandbox_files`      | 列出目录                |
+  | `start_preview_server`    | 启动服务 + 返回预览 URL |
+  | `install_python_packages` | `pip install`         |
+  | `install_node_packages`   | `npm install`         |
 
   每个工具执行时通过 `event_queue` 推送 `tool_called` / `tool_result` 事件。
-
 - [ ] `app/agent/tools/search_tools.py`
+
   - `search_web` — Tavily API 搜索
   - Settings 新增 `tavily_api_key: str = ""`
-
 - [ ] `app/agent/tools/file_tools.py`
+
   - `read_attachment` — 从 COS/OSS 读取用户上传的附件内容
 
 #### 4.4 Agent 节点
@@ -314,23 +313,21 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 - [ ] `app/agent/nodes/plan_node.py` — Plan Agent 节点
 
   System Prompt 关键规则：
+
   - 代码/游戏类任务优先规划 Web 实现路径（HTML+JS 或 Web 框架）
   - 步骤数 3~8 个
   - 输出严格 JSON：`{"steps": [...], "summary": "..."}`
   - 推送 `thinking` 事件（调用前）、`plan_created` 事件（完成后）
-
 - [ ] `app/agent/nodes/execute_node.py` — ReAct 执行节点
 
   - 使用 LangGraph `create_react_agent` 构建 ReAct Agent
   - 注入 LangChain `CallbackHandler` 捕获工具调用事件 → `event_queue`
   - 执行失败时 `step.status = "failed"`，触发重新规划
   - 推送 `step_started` / `step_completed` / `step_failed` 事件
-
 - [ ] `app/agent/nodes/replan_node.py` — 重新规划节点
 
   - 基于已完成结果和失败原因，调用 LLM 更新剩余步骤
   - 推送 `plan_updated` 事件
-
 - [ ] `app/agent/nodes/summarize_node.py` — 总结节点
 
   - 流式生成最终答案，逐 token 推送 `answer_chunk` 事件
@@ -376,7 +373,7 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
     │   └── 更新 conversation.status = "completed"
     ├── 10. 异常处理：推送 error 事件，更新状态为 "error"
     └── 11. finally：释放 Redis 会话运行锁
-  
+
   persist_event(message_id, event, sequence)  # 新增方法
     ├── INSERT INTO message_events (message_id, event_type, event_data, sequence)
     └── LPUSH message:{message_id}:events <event_json>
@@ -396,6 +393,7 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
   ```
 
   核心实现：
+
   ```python
   async def event_generator():
       queue = asyncio.Queue()
@@ -415,7 +413,6 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
   ```
 
   **防重复请求**：发消息前执行 `Redis SETNX conversation:{id}:lock`，已加锁则返回 HTTP 409。
-
 - [ ] 在 `app/router/router.py` 中注册 `chat_router`
 
 #### 5.3 新增 Schema
@@ -514,17 +511,17 @@ TAVILY_API_KEY=tvly-xxxx
 
 #### 7.3 端到端测试场景
 
-| 场景 | 验证点 |
-|------|------|
-| 用户发消息 → 收到 SSE 计划步骤 | plan_created 事件格式正确 |
-| ReAct Agent 调用 search_web | tool_called / tool_result 事件 |
-| 沙箱写文件 + 读文件 | file_created 事件，内容一致 |
-| Python HTTP Server 预览 | preview_url 事件，URL 可访问 |
-| Next.js 项目创建 + 预览 | npm install → dev → 预览 URL |
-| 用户发第二条消息（继续修改） | 沙箱快照恢复，文件仍存在 |
-| 上传 CSV → Agent 分析并绘图 | 附件读取 + Python 执行 |
-| LLM 未配置时发消息 | HTTP 400 错误响应 |
-| 工作流执行中重复发消息 | HTTP 409 冲突响应 |
+| 场景                            | 验证点                         |
+| ------------------------------- | ------------------------------ |
+| 用户发消息 → 收到 SSE 计划步骤 | plan_created 事件格式正确      |
+| ReAct Agent 调用 search_web     | tool_called / tool_result 事件 |
+| 沙箱写文件 + 读文件             | file_created 事件，内容一致    |
+| Python HTTP Server 预览         | preview_url 事件，URL 可访问   |
+| Next.js 项目创建 + 预览         | npm install → dev → 预览 URL |
+| 用户发第二条消息（继续修改）    | 沙箱快照恢复，文件仍存在       |
+| 上传 CSV → Agent 分析并绘图    | 附件读取 + Python 执行         |
+| LLM 未配置时发消息              | HTTP 400 错误响应              |
+| 工作流执行中重复发消息          | HTTP 409 冲突响应              |
 
 #### 7.4 Prompt 调优重点
 
@@ -542,7 +539,6 @@ TAVILY_API_KEY=tvly-xxxx
   tar --exclude='*/node_modules' --exclude='*/__pycache__' \
       --exclude='*.pyc' -czf /tmp/snapshot.tar.gz -C /home/user .
   ```
-
 - [ ] SSE 连接断开检测：客户端断开时，通过 `request.is_disconnected()` 取消后台工作流 Task
 
 ---
@@ -565,11 +561,11 @@ Phase 2 和 Phase 3 可**并行开发**（相互独立，在 Phase 4 前完成�
 
 ## 关键风险与应对
 
-| 风险 | 概率 | 应对 |
-|------|------|------|
-| E2B 沙箱启动慢（10~30s） | 高 | 自定义模板预装依赖；在 SSE 推送 `thinking` 事件告知用户 |
-| Next.js npm install 超时 | 中 | 自定义模板预缓存 node_modules；设置 E2B timeout ≥ 3600s |
-| LLM 输出 Plan JSON 格式错误 | 中 | 使用 `with_structured_output` 或重试解析；最多重试3次 |
-| SSE 连接中途断开 | 中 | 前端断开时取消 Task；工作流结果写入 DB，可查消息历史恢复 |
-| COS/OSS 上传失败 | 低 | 重试3次；失败不影响消息完成，仅记录错误日志 |
-| 沙箱快照 tar.gz 过大 | 低 | 排除 node_modules；限制最大 500MB |
+| 风险                        | 概率 | 应对                                                      |
+| --------------------------- | ---- | --------------------------------------------------------- |
+| E2B 沙箱启动慢（10~30s）    | 高   | 自定义模板预装依赖；在 SSE 推送 `thinking` 事件告知用户 |
+| Next.js npm install 超时    | 中   | 自定义模板预缓存 node_modules；设置 E2B timeout ≥ 3600s  |
+| LLM 输出 Plan JSON 格式错误 | 中   | 使用 `with_structured_output` 或重试解析；最多重试3次   |
+| SSE 连接中途断开            | 中   | 前端断开时取消 Task；工作流结果写入 DB，可查消息历史恢复  |
+| COS/OSS 上传失败            | 低   | 重试3次；失败不影响消息完成，仅记录错误日志               |
+| 沙箱快照 tar.gz 过大        | 低   | 排除 node_modules；限制最大 500MB                         |

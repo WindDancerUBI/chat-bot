@@ -237,7 +237,7 @@ class UploadService:
     async def upload_user_file(
         self,
         user_id: uuid.UUID,
-        conversation_id: uuid.UUID,
+        session_id: uuid.UUID,
         file_name: str,
         file_content: bytes,
         content_type: str | None = None,
@@ -255,7 +255,7 @@ class UploadService:
 
         # 防止路径穿越，清理文件名
         safe_name = _sanitize_filename(file_name)
-        key = f"uploads/{user_id}/{conversation_id}/{uuid.uuid7()}_{safe_name}"
+        key = f"uploads/{user_id}/{session_id}/{uuid.uuid7()}_{safe_name}"
 
         url = await self._storage.upload(
             key=key,
@@ -264,7 +264,7 @@ class UploadService:
         )
 
         attachment = AttachmentModel(
-            conversation_id=conversation_id,
+            session_id=session_id,
             file_name=safe_name,
             file_size=len(file_content),
             mime_type=content_type,
@@ -279,7 +279,7 @@ class UploadService:
 
     async def upload_sandbox_output(
         self,
-        conversation_id: uuid.UUID,
+        session_id: uuid.UUID,
         message_id: uuid.UUID,
         file_name: str,
         file_content: bytes,
@@ -291,7 +291,7 @@ class UploadService:
             content_type = content_type or "application/octet-stream"
 
         safe_name = _sanitize_filename(file_name)
-        key = f"sandbox-outputs/{conversation_id}/{message_id}/{safe_name}"
+        key = f"sandbox-outputs/{session_id}/{message_id}/{safe_name}"
 
         url = await self._storage.upload(
             key=key,
@@ -300,7 +300,7 @@ class UploadService:
         )
 
         attachment = AttachmentModel(
-            conversation_id=conversation_id,
+            session_id=session_id,
             message_id=message_id,
             file_name=safe_name,
             file_size=len(file_content),
@@ -316,12 +316,12 @@ class UploadService:
 
     async def upload_sandbox_archive(
         self,
-        conversation_id: uuid.UUID,
+        session_id: uuid.UUID,
         message_id: uuid.UUID,
         archive_bytes: bytes,
     ) -> str:
         """上传沙箱完整快照 tar.gz，返回 URL（用于跨消息恢复）"""
-        key = f"sandbox-snapshots/{conversation_id}/{message_id}/snapshot.tar.gz"
+        key = f"sandbox-snapshots/{session_id}/{message_id}/snapshot.tar.gz"
         url = await self._storage.upload(
             key=key,
             data=archive_bytes,
@@ -344,18 +344,18 @@ def _sanitize_filename(name: str) -> str:
 {bucket}/
 ├── uploads/
 │   └── {user_id}/
-│       └── {conversation_id}/
+│       └── {session_id}/
 │           └── {uuid}_{filename}          # 用户上传附件
 │
 ├── sandbox-outputs/
-│   └── {conversation_id}/
+│   └── {session_id}/
 │       └── {message_id}/
 │           ├── index.html                  # 单个沙箱产物文件
 │           ├── style.css
 │           └── main.js
 │
 └── sandbox-snapshots/
-    └── {conversation_id}/
+    └── {session_id}/
         └── {message_id}/
             └── snapshot.tar.gz             # 完整沙箱快照（跨消息恢复用）
 ```

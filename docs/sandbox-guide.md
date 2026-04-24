@@ -45,7 +45,18 @@ sandbox_id（字符串）用于标识，存入数据库
 - **Node.js**：通过 Shell `node script.js` 执行
 - **Shell**：任意 bash 命令
 - **包安装**：`pip install xxx` / `npm install xxx`
+- **运行时版本管理**：通过 `uv` / `nvm` 动态安装并切换 Python / Node.js 版本
 - **Web 服务预览**：启动 HTTP 服务后，通过 `sandbox.get_host(3000)` 获取预览 URL
+- **浏览器搜索与网页访问**：通过 Playwright 在沙箱浏览器中执行公开网页搜索与页面抓取
+
+### 2.3 运行时版本管理策略
+
+默认不依赖自定义 E2B 模板预装运行时管理工具，而是在任务执行阶段按需检查与准备：
+
+1. Python 版本要求：先 `ensure_uv()`，再 `use_python_version(version)`
+2. Node.js 版本要求：先 `ensure_nvm()`，再 `use_node_version(version)`
+3. 若工具不存在，则自动安装；若已存在，则直接切换版本
+4. 版本切换结果通过 `tool_result` 事件回传，供前端展示
 
 ---
 
@@ -59,7 +70,7 @@ from typing import AsyncGenerator
 import asyncio
 
 class SandboxClient:
-    """E2B 沙箱客户端，与一个 conversation 绑定"""
+    """E2B 沙箱客户端，与一个 session 绑定"""
 
     def __init__(self, sandbox: AsyncSandbox):
         self._sandbox = sandbox
@@ -109,6 +120,21 @@ class SandboxClient:
             "stderr": result.stderr,
             "exit_code": result.exit_code,
         }
+
+    async def ensure_uv(self) -> dict:
+        """检查 uv 是否存在，不存在则安装"""
+
+    async def ensure_nvm(self) -> dict:
+        """检查 nvm 是否存在，不存在则安装"""
+
+    async def use_python_version(self, version: str) -> dict:
+        """使用 uv 安装并切换 Python 版本"""
+
+    async def use_node_version(self, version: str) -> dict:
+        """使用 nvm 安装并切换 Node.js 版本"""
+
+    async def get_runtime_versions(self) -> dict:
+        """查看当前 Python / Node.js / npm / uv 版本"""
 
     # ── 文件操作 ────────────────────────────────────────────────
 
@@ -183,7 +209,7 @@ import uuid
 class SandboxSessionManager:
     """
     管理沙箱会话的生命周期：
-    - 每个 conversation 对应一个沙箱会话记录
+    - 每个 session 对应一个沙箱会话记录
     - 消息执行开始：创建或恢复沙箱
     - 消息执行完毕：打包上传快照，关闭沙箱
     """
@@ -194,7 +220,7 @@ class SandboxSessionManager:
 
     async def get_or_create_sandbox(
         self,
-        conversation_id: uuid.UUID
+        session_id: uuid.UUID
     ) -> SandboxClient:
         """
         获取或创建沙箱：
@@ -202,7 +228,7 @@ class SandboxSessionManager:
         2. 如果有快照 URL，下载并恢复到新沙箱
         3. 否则直接创建新沙箱
         """
-        session = await self._get_session(conversation_id)
+        session = await self._get_session(session_id)
         sandbox = await SandboxClient.create()
 
         if session and session.snapshot_url:
@@ -211,12 +237,12 @@ class SandboxSessionManager:
             await sandbox.restore_from_archive(archive)
 
         # 更新 sandbox_id
-        await self._upsert_session(conversation_id, sandbox.sandbox_id)
+        await self._upsert_session(session_id, sandbox.sandbox_id)
         return sandbox
 
     async def save_snapshot(
         self,
-        conversation_id: uuid.UUID,
+        session_id: uuid.UUID,
         sandbox: SandboxClient,
         message_id: uuid.UUID,
     ) -> str:
@@ -225,14 +251,14 @@ class SandboxSessionManager:
         返回快照 URL。
         """
         archive_bytes = await sandbox.create_snapshot_archive()
-        key = f"sandbox-snapshots/{conversation_id}/{message_id}/snapshot.tar.gz"
+        key = f"sandbox-snapshots/{session_id}/{message_id}/snapshot.tar.gz"
         url = await self._storage.upload(
             key=key,
             data=archive_bytes,
             content_type="application/gzip"
         )
         await self._upsert_session(
-            conversation_id,
+            session_id,
             sandbox_id=None,
             snapshot_url=url,
             snapshot_key=key,
@@ -250,106 +276,68 @@ class SandboxSessionManager:
 
 ---
 
-## 5. LangChain 沙箱工具定义
+## 5. LangChain 工具集划分
 
-```python
-# app/agent/tools/sandbox_tools.py
+不再维护单一 `sandbox_tools.py`，而是按职责拆分工具集，减少单文件复杂度并提升 ReAct 的工具选择准确率。
 
-from langchain_core.tools import tool
-from app.sandbox.e2b_client import SandboxClient
+### 5.1 browser_tools.py
 
-def create_sandbox_tools(sandbox: SandboxClient, event_queue) -> list:
-    """
-    根据当前沙箱实例，动态创建工具列表。
-    每个工具执行时会向 event_queue 推送事件。
-    """
+负责浏览器相关能力：
 
-    @tool
-    async def run_python(code: str) -> str:
-        """
-        在安全沙箱中执行 Python 代码。
-        适用场景：数据分析、绘图、文件处理、安装依赖等。
-        输入：Python 代码字符串
-        输出：代码执行结果（stdout + stderr）
-        """
-        await event_queue.put({"type": "tool_called", "tool": "run_python", "input": code[:200]})
-        result = await sandbox.run_python(code)
-        output = "\n".join(result["stdout"]) if result["stdout"] else ""
-        if result["error"]:
-            output += f"\nError: {result['error']}"
-        await event_queue.put({"type": "tool_result", "tool": "run_python", "output": output[:500]})
-        return output
+- `search_web`：在沙箱 Playwright 浏览器中打开公开搜索引擎页面并提取结果卡片
+- `browse_web`：打开任意网页并提取标题、正文和关键链接
+- `start_preview_server`：启动 Web 服务并返回预览 URL
 
-    @tool
-    async def run_nodejs(code: str) -> str:
-        """
-        在安全沙箱中执行 Node.js 代码。
-        适用场景：前端代码测试、npm 包操作、JSON 处理等。
-        """
-        await event_queue.put({"type": "tool_called", "tool": "run_nodejs", "input": code[:200]})
-        result = await sandbox.run_shell(f"node -e {repr(code)}")
-        output = result["stdout"] + result["stderr"]
-        await event_queue.put({"type": "tool_result", "tool": "run_nodejs", "output": output[:500]})
-        return output
+说明：`search_web` 不再依赖 Tavily / Bing API Key，而是在沙箱浏览器中完成搜索。
 
-    @tool
-    async def run_shell(command: str) -> str:
-        """
-        在安全沙箱中执行 Shell 命令。
-        适用场景：文件操作、安装软件包、运行脚本等。
-        """
-        await event_queue.put({"type": "tool_called", "tool": "run_shell", "input": command})
-        result = await sandbox.run_shell(command)
-        output = result["stdout"] + result["stderr"]
-        await event_queue.put({"type": "tool_result", "tool": "run_shell", "output": output[:500]})
-        return output
+### 5.2 shell_tools.py
 
-    @tool
-    async def write_file(path: str, content: str) -> str:
-        """
-        在沙箱中写入文件。
-        path：文件路径（如 /home/user/app/index.html）
-        content：文件内容
-        """
-        await event_queue.put({"type": "tool_called", "tool": "write_file", "input": f"{path} ({len(content)} chars)"})
-        await sandbox.write_file(path, content)
-        await event_queue.put({"type": "tool_result", "tool": "write_file", "output": f"文件已写入: {path}"})
-        return f"文件已成功写入: {path}"
+负责 Shell、包管理与运行时版本切换：
 
-    @tool
-    async def read_sandbox_file(path: str) -> str:
-        """读取沙箱中指定路径的文件内容"""
-        content = await sandbox.read_file(path)
-        return content.decode("utf-8", errors="replace")
+- `run_shell`
+- `ensure_uv`
+- `ensure_nvm`
+- `use_python_version`
+- `use_node_version`
+- `get_runtime_versions`
+- `install_python_packages`
+- `install_node_packages`
 
-    @tool
-    async def list_sandbox_files(directory: str = "/home/user") -> str:
-        """列出沙箱指定目录下的文件"""
-        files = await sandbox.list_files(directory)
-        return "\n".join(f"{f['type']}: {f['path']}" for f in files)
+当用户显式要求 `Python 3.12`、`Node 20` 等版本时，必须先调用 `ensure_uv` / `ensure_nvm`，再执行 `use_python_version` / `use_node_version`。
 
-    @tool
-    async def start_preview_server(port: int = 3000, start_command: str = "") -> str:
-        """
-        在沙箱中启动 HTTP 服务器并返回预览 URL。
-        适用场景：预览网页、展示前端项目等。
-        port：端口号（默认 3000）
-        start_command：启动命令（如 "python -m http.server 3000" 或 "npm start"），
-                       留空时默认用 python 启动简单 HTTP 服务
-        """
-        if not start_command:
-            start_command = f"cd /home/user && python3 -m http.server {port}"
-        url = await sandbox.start_preview_server(port=port, command=start_command)
-        await event_queue.put({
-            "type": "preview_url",
-            "url": url,
-            "port": port,
-        })
-        return f"预览服务已启动，访问地址：{url}"
+### 5.3 code_tools.py
 
-    return [run_python, run_nodejs, run_shell, write_file, read_sandbox_file,
-            list_sandbox_files, start_preview_server]
-```
+负责代码执行：
+
+- `run_python`：Jupyter 内核执行 Python，返回 stdout / stderr / results
+- `run_nodejs`：执行 Node.js 代码
+
+### 5.4 file_tools.py
+
+负责沙箱文件操作：
+
+- `write_file`
+- `read_sandbox_file`
+- `list_sandbox_files`
+
+### 5.5 attachment_tools.py
+
+负责对象存储附件与沙箱之间的数据流转：
+
+- `read_attachment`：从 COS/OSS 读取用户上传附件内容
+- `download_attachment_to_sandbox`：下载附件到沙箱目录
+- `upload_sandbox_file`：上传沙箱产物到 COS/OSS
+- `upload_sandbox_archive`：上传完整沙箱快照归档
+
+### 5.6 事件规范
+
+所有工具统一通过事件发布器推送：
+
+- `tool_called`
+- `tool_result`
+- `preview_url`（仅浏览器/预览相关工具）
+
+事件统一写入 PostgreSQL `message_events`；SSE 订阅端按 `message_id + sequence` 从数据库增量读取，不依赖 Redis 或请求内内存队列。
 
 ---
 
@@ -384,7 +372,7 @@ def create_sandbox_tools(sandbox: SandboxClient, event_queue) -> list:
 用户发送第二条消息
         │
         ▼
-查询 sandbox_sessions（by conversation_id）
+查询 sandbox_sessions（by session_id）
         │
         ├── 有 snapshot_url？
         │       │

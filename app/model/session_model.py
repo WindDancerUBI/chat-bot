@@ -1,18 +1,21 @@
 from datetime import UTC, datetime
 import uuid
 from typing import TYPE_CHECKING
-from sqlalchemy import UUID, DateTime, ForeignKey, String, Text, text
+
+from sqlalchemy import UUID, DateTime, ForeignKey, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base
 
 if TYPE_CHECKING:
-    from .user_model import UserModel
     from .message_model import MessageModel
+    from .sandbox_session_model import SandboxSessionModel
+    from .user_model import UserModel
+    from .workflow_job_model import WorkflowJobModel
 
 
-class ConversationModel(Base):
-    __tablename__ = "conversations"
+class SessionModel(Base):
+    __tablename__ = "sessions"
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -34,15 +37,13 @@ class ConversationModel(Base):
     title: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True,
-        comment="会话标题（取第一条消息前30字）",
+        comment="会话标题（取第一条用户消息前30字）",
     )
 
-    status: Mapped[str] = mapped_column(
-        String(20),
-        nullable=False,
-        default="idle",
-        server_default="idle",
-        comment="会话状态: idle | running | completed | error",
+    last_message_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="最后一条消息时间，用于会话排序",
     )
 
     created_at: Mapped[datetime] = mapped_column(
@@ -60,11 +61,24 @@ class ConversationModel(Base):
         comment="更新时间",
     )
 
-    # 关联关系
     user: Mapped["UserModel"] = relationship("UserModel", back_populates=None, lazy="noload")
     messages: Mapped[list["MessageModel"]] = relationship(
         "MessageModel",
-        back_populates="conversation",
+        back_populates="session",
+        cascade="all, delete-orphan",
+        order_by="MessageModel.sequence",
+        lazy="noload",
+    )
+    workflow_jobs: Mapped[list["WorkflowJobModel"]] = relationship(
+        "WorkflowJobModel",
+        back_populates="session",
+        cascade="all, delete-orphan",
+        lazy="noload",
+    )
+    sandbox_session: Mapped["SandboxSessionModel | None"] = relationship(
+        "SandboxSessionModel",
+        back_populates="session",
+        uselist=False,
         cascade="all, delete-orphan",
         lazy="noload",
     )

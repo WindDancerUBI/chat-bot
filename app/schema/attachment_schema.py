@@ -8,7 +8,7 @@ class AttachmentSchema(BaseModel):
     """附件详情响应体"""
 
     id: uuid.UUID = Field(..., description="附件 ID")
-    conversation_id: uuid.UUID = Field(..., description="所属会话 ID")
+    session_id: uuid.UUID = Field(..., description="所属会话 ID")
     message_id: uuid.UUID | None = Field(None, description="关联消息 ID（上传时为空）")
     file_name: str = Field(..., description="文件名")
     file_size: int | None = Field(None, description="文件大小（字节）")

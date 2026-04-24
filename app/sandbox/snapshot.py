@@ -24,8 +24,8 @@ class SandboxSessionManager:
         self._db = db
         self._storage = storage
 
-    async def get_or_create_sandbox(self, conversation_id: uuid.UUID) -> SandboxClient:
-        session = await self._get_session(conversation_id)
+    async def get_or_create_sandbox(self, session_id: uuid.UUID) -> SandboxClient:
+        session = await self._get_session_record(session_id)
         if session and session.sandbox_id:
             try:
                 sandbox = await SandboxClient.connect(session.sandbox_id)
@@ -39,24 +39,24 @@ class SandboxSessionManager:
             archive = await self._storage.download(session.snapshot_key)
             await sandbox.restore_from_archive(archive)
 
-        await self._upsert_session(conversation_id, sandbox_id=sandbox.sandbox_id)
+        await self._upsert_session(session_id, sandbox_id=sandbox.sandbox_id)
         return sandbox
 
     async def save_snapshot(
         self,
-        conversation_id: uuid.UUID,
+        session_id: uuid.UUID,
         sandbox: SandboxClient,
         message_id: uuid.UUID,
     ) -> str:
         archive_bytes = await sandbox.create_snapshot_archive()
-        key = f"sandbox-snapshots/{conversation_id}/{message_id}/snapshot.tar.gz"
+        key = f"sandbox-snapshots/{session_id}/{message_id}/snapshot.tar.gz"
         url = await self._storage.upload(
             key=key,
             data=archive_bytes,
             content_type="application/gzip",
         )
         await self._upsert_session(
-            conversation_id,
+            session_id,
             sandbox_id=None,
             snapshot_url=url,
             snapshot_key=key,
@@ -65,7 +65,7 @@ class SandboxSessionManager:
 
     async def register_preview_sandbox(
         self,
-        conversation_id: uuid.UUID,
+        session_id: uuid.UUID,
         sandbox_id: str,
         url: str,
     ) -> None:
@@ -74,14 +74,14 @@ class SandboxSessionManager:
             seconds=settings.e2b_preview_max_keepalive
         )
         await self._upsert_session(
-            conversation_id,
+            session_id,
             preview_sandbox_id=sandbox_id,
             preview_url=url,
             preview_expires_at=expires_at,
         )
 
-    async def keepalive_preview_sandbox(self, conversation_id: uuid.UUID) -> None:
-        session = await self._require_session(conversation_id)
+    async def keepalive_preview_sandbox(self, session_id: uuid.UUID) -> None:
+        session = await self._require_session_record(session_id)
         if not session.preview_sandbox_id:
             return
 
@@ -117,25 +117,25 @@ class SandboxSessionManager:
             files.append(entry)
         return files
 
-    async def _get_session(
+    async def _get_session_record(
         self,
-        conversation_id: uuid.UUID,
+        session_id: uuid.UUID,
     ) -> SandboxSessionModel | None:
         return await self._db.scalar(
             select(SandboxSessionModel).where(
-                SandboxSessionModel.conversation_id == conversation_id
+                SandboxSessionModel.session_id == session_id
             )
         )
 
-    async def _require_session(self, conversation_id: uuid.UUID) -> SandboxSessionModel:
-        session = await self._get_session(conversation_id)
+    async def _require_session_record(self, session_id: uuid.UUID) -> SandboxSessionModel:
+        session = await self._get_session_record(session_id)
         if session is None:
-            raise ValueError(f"sandbox session not found: {conversation_id}")
+            raise ValueError(f"sandbox session not found: {session_id}")
         return session
 
     async def _upsert_session(
         self,
-        conversation_id: uuid.UUID,
+        session_id: uuid.UUID,
         sandbox_id: str | None | object = ...,
         snapshot_url: str | None | object = ...,
         snapshot_key: str | None | object = ...,
@@ -143,9 +143,9 @@ class SandboxSessionManager:
         preview_url: str | None | object = ...,
         preview_expires_at: datetime | None | object = ...,
     ) -> SandboxSessionModel:
-        session = await self._get_session(conversation_id)
+        session = await self._get_session_record(session_id)
         if session is None:
-            session = SandboxSessionModel(conversation_id=conversation_id)
+            session = SandboxSessionModel(session_id=session_id)
             self._db.add(session)
 
         self._apply_patch(

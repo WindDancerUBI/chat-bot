@@ -38,7 +38,7 @@ _MAX_FILE_COUNT = 10
     response_model=Response[list[AttachmentUploadResponseSchema]],
 )
 async def upload_files(
-    conversation_id: uuid.UUID,
+    session_id: uuid.UUID,
     current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
     upload_service: Annotated[UploadService, Depends(get_upload_service)],
     files: list[UploadFile] = File(description="要上传的文件列表（最多 10 个）"),
@@ -56,7 +56,7 @@ async def upload_files(
 
         attachment = await upload_service.upload_user_file(
             user_id=current_user.id,
-            conversation_id=conversation_id,
+            session_id=session_id,
             file_name=file.filename or "unnamed",
             file_content=content,
             content_type=file.content_type,
@@ -92,7 +92,7 @@ async def get_attachment(
     return Response.ok(
         data=AttachmentDetailSchema(
             **AttachmentUploadResponseSchema.model_validate(attachment).model_dump(),
-            conversation_id=attachment.conversation_id,
+            session_id=attachment.session_id,
             message_id=attachment.message_id,
             source=attachment.source,
             download_url=download_url,

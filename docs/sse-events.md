@@ -5,14 +5,20 @@
 后端通过 **Server-Sent Events（SSE）** 将 Agent 工作流的每个阶段实时推送给前端。
 前端使用 `EventSource` 或 `fetch` + `ReadableStream` 订阅事件流，渲染 Chat Running 页面。
 
+前端展示约定：
+
+- 聊天框上方的**步骤列表**只展示 assistant message 对应的 `message_steps`（接口层可聚合返回为 `plan_steps`）
+- 聊天消息区域展示该 assistant message 对应的全部 `message_events`
+- 因此，`message_steps` 是步骤栏状态表，`message_events` 是消息区域时间线；不要靠回放全量事件来重建步骤栏
+
 ---
 
 ## 2. 连接方式
 
-### 2.1 触发消息并建立事件流
+### 2.1 发送消息与建立事件流
 
 ```http
-POST /api/chat/{conversation_id}/messages
+POST /api/sessions/{session_id}/messages
 Content-Type: application/json
 Authorization: Bearer <jwt_token>
 
@@ -21,15 +27,20 @@ Authorization: Bearer <jwt_token>
   "attachment_ids": ["uuid1", "uuid2"]  // 可选，已上传附件的ID列表
 }
 
-响应：
-Content-Type: text/event-stream
-Cache-Control: no-cache
-X-Accel-Buffering: no
+响应 202：
+{
+  "assistant_message_id": "msg-uuid",
+  "job_id": "job-uuid",
+  "status": "queued",
+  "stream_url": "/api/sessions/{session_id}/messages/msg-uuid/events/stream?after_sequence=0"
+}
+```
 
-data: {"type": "connected", ...}\n\n
-data: {"type": "plan_created", ...}\n\n
-...
-data: {"type": "completed", ...}\n\n
+随后前端单独订阅：
+
+```http
+GET /api/sessions/{session_id}/messages/{message_id}/events/stream?after_sequence=0
+Accept: text/event-stream
 ```
 
 ### 2.2 SSE 数据格式
@@ -40,19 +51,45 @@ data: {"type": "completed", ...}\n\n
 data: {JSON 对象}\n\n
 ```
 
+### 2.3 通用字段约定
+
+所有运行态事件建议统一带上以下公共字段：
+
+```json
+{
+  "type": "tool_called",
+  "sequence": 12,
+  "status": "running",
+  "timestamp": "2026-04-23T10:00:50Z"
+}
+```
+
+其中：
+
+- `sequence`：消息内单调递增序号，由 ChatService 维护
+- `status`：当前消息状态快照，建议值为 `queued` / `running` / `waiting_tool` / `completed` / `error` / `cancelled`
+- `timestamp`：事件产生时间
+
+### 2.4 UI 渲染约定
+
+- `plan_created` / `plan_updated`：更新顶部步骤栏整体快照，同时进入消息区域事件流
+- `step_started` / `step_completed` / `step_failed`：更新顶部步骤栏中对应步骤状态，同时进入消息区域事件流
+- `thinking` / `tool_called` / `tool_result` / `answer_chunk` / `attachments_uploaded`：只用于消息区域展示
+- 前端重新登录时，优先读取 `message_steps`（或后端聚合后的 `plan_steps`）渲染步骤栏，再读取 `message_events` 渲染消息区域
+
 ---
 
 ## 3. 事件类型完整定义
 
-### 3.1 `connected` — 连接建立
+### 3.1 `queued` — 消息已入队
 
-工作流开始执行时，立即发送。
+发消息接口返回 202 后写入，表示后台任务已经创建。
 
 ```json
 {
-  "type": "connected",
+  "type": "queued",
   "message_id": "uuid-string",
-  "conversation_id": "uuid-string",
+  "session_id": "uuid-string",
   "timestamp": "2026-04-23T10:00:00Z"
 }
 ```
@@ -77,6 +114,8 @@ data: {JSON 对象}\n\n
 
 Plan Agent 生成计划步骤后发送。
 
+该事件除了进入 `message_events` 时间线外，还需要同步写入 `message_steps`，供顶部步骤栏直接读取。
+
 ```json
 {
   "type": "plan_created",
@@ -98,6 +137,8 @@ Plan Agent 生成计划步骤后发送。
 ### 3.4 `plan_updated` — 计划步骤更新（重新规划）
 
 执行过程中需要调整计划时发送。
+
+该事件发送后，需要覆盖 `message_steps`，保证顶部步骤栏总是反映最新计划。
 
 ```json
 {
@@ -121,6 +162,8 @@ Plan Agent 生成计划步骤后发送。
 
 每个步骤开始前发送。
 
+同时更新对应 `message_steps.status = running`。
+
 ```json
 {
   "type": "step_started",
@@ -136,6 +179,8 @@ Plan Agent 生成计划步骤后发送。
 ### 3.6 `step_completed` — 步骤执行完成
 
 每个步骤完成后发送。
+
+同时更新对应 `message_steps.status = completed` 以及 `result_summary`。
 
 ```json
 {
@@ -154,6 +199,8 @@ Plan Agent 生成计划步骤后发送。
 
 步骤执行出错时发送（之后可能触发 `plan_updated`）。
 
+同时更新对应 `message_steps.status = failed`。
+
 ```json
 {
   "type": "step_failed",
@@ -168,7 +215,7 @@ Plan Agent 生成计划步骤后发送。
 
 ### 3.8 `tool_called` — 工具调用
 
-ReAct Agent 调用工具时发送（展示在步骤详情中）。
+ReAct Agent 调用工具时发送，展示在消息区域事件流中。
 
 ```json
 {
@@ -190,12 +237,20 @@ ReAct Agent 调用工具时发送（展示在步骤详情中）。
 | `run_python`           | 执行 Python 代码  | `code`      |
 | `run_nodejs`           | 执行 Node.js 代码 | `code`      |
 | `run_shell`            | 执行 Shell 命令   | `terminal`  |
+| `ensure_uv`            | 检查或安装 uv     | `terminal`  |
+| `ensure_nvm`           | 检查或安装 nvm    | `terminal`  |
+| `use_python_version`   | 切换 Python 版本  | `terminal`  |
+| `use_node_version`     | 切换 Node.js 版本 | `terminal`  |
 | `write_file`           | 写入文件          | `file-edit` |
 | `read_sandbox_file`    | 读取文件          | `file`      |
 | `list_sandbox_files`   | 查看文件列表      | `folder`    |
+| `browse_web`           | 浏览网页          | `globe`     |
 | `start_preview_server` | 启动预览服务      | `globe`     |
 | `search_web`           | 搜索网络          | `search`    |
 | `read_attachment`      | 读取附件          | `paperclip` |
+| `download_attachment_to_sandbox` | 下载附件到沙箱 | `download` |
+| `upload_sandbox_file`  | 上传沙箱文件      | `upload`    |
+| `upload_sandbox_archive` | 上传沙箱快照    | `archive`   |
 
 ---
 
@@ -380,48 +435,63 @@ Plan Agent 阶段
 
 ---
 
-## 5. 事件持久化与历史回放（方案 B）
+## 5. 事件持久化与历史回放（PostgreSQL 单源）
 
 ### 5.1 设计思路
 
-SSE 事件流是一次性的：连接断开后事件消失，历史消息无法重现完整执行过程。  
-为此在 `message_events` 表中同步持久化每条事件，支持：
+SSE 事件流本身是一次性的，但消息执行必须是**可持续、可回放、与页面连接解耦**的。因此本方案采用 PostgreSQL 单一状态源：
 
-- 前端断线重连后从 Redis 缓存快速补齐未收到的事件
-- 查看历史消息时通过 REST 接口完整回放执行过程
+- Worker 执行过程中，所有事件统一写入 `message_events`
+- `workflow_jobs` 负责后台执行、状态跟踪和失败重试
+- SSE 订阅端不参与执行，只从数据库读取 `after_sequence` 之后的事件
+- 用户关闭页面后，后台 worker 继续运行；重新登录时直接回放历史消息和历史事件
+- 如果用户重试同一条失败或取消的 assistant message，服务端会先删除该 message 旧的 `message_steps` 与 `message_events`，再从 `queued` 重新开始；历史回放只针对最新这一轮执行
+- 因为旧事件会被清空，所以重试后的第一条事件仍然是 `queued`，`sequence` 从 1 重新开始
 
-### 5.2 双通道写入流程
+这样可以避免 Redis / PostgreSQL 双写不一致，也避免把工作流生命周期绑在 HTTP 请求上。
+
+### 5.2 单通道写入与读取流程
 
 ```
-Agent 工作流产生事件
+用户 POST 发消息
          │
          ▼
-   asyncio.Queue
-    ├─────────────────────────────────────────────────────────┐
-    ▼                                                         ▼
-SSE 推送（yield 给 StreamingResponse）          DB 写入 + Redis 缓存
-                                                  ├── INSERT INTO message_events
-                                                  │     (message_id, event_type,
-                                                  │      event_data, sequence)
-                                                  └── LPUSH message:{id}:events <json>
-                                                        (LTRIM 保留最近 200 条)
+ChatService.create_message_job()
+  ├── INSERT user message
+  ├── INSERT assistant message(status=queued)
+  ├── INSERT workflow_jobs(status=queued)
+  └── INSERT message_events(type=queued, sequence=1)
+         │
+         ▼
+Workflow Worker 抢占任务（FOR UPDATE SKIP LOCKED）
+         │
+         ▼
+LangGraph 工作流执行
+         │
+         ▼
+ChatService.publish_event()
+  ├── INSERT INTO message_events
+  ├── UPDATE messages.status
+  └── UPDATE workflow_jobs.status / updated_at
+         │
+         ├──────────────► GET /events        （历史回放）
+         └──────────────► GET /events/stream （SSE 增量订阅）
 ```
 
-**sequence** 字段从 1 开始单调递增，由 ChatService 内部计数器维护，确保顺序正确。  
-写入 DB 采用 `asyncio.create_task` 异步不阻塞 SSE 推送。
+`sequence` 字段从 1 开始单调递增，并对 `(message_id, sequence)` 建唯一约束。由于同一条 message 同时只允许一个活跃 worker，事件顺序可以由该 worker 本地维护；恢复执行时从数据库中的最大 `sequence` 续接。
 
 ### 5.3 历史事件回放接口
 
 ```http
-GET /api/conversations/{conversation_id}/messages/{message_id}/events
+GET /api/sessions/{session_id}/messages/{message_id}/events
 Authorization: Bearer <jwt_token>
 
 响应 200：
 {
   "message_id": "uuid-string",
   "events": [
-    { "sequence": 1, "event_type": "connected", "event_data": {...}, "created_at": "..." },
-    { "sequence": 2, "event_type": "thinking",  "event_data": {...}, "created_at": "..." },
+    { "sequence": 1, "event_type": "queued", "status": "queued", "event_data": {...}, "created_at": "..." },
+    { "sequence": 2, "event_type": "thinking", "status": "running", "event_data": {...}, "created_at": "..." },
     ...
   ]
 }
@@ -431,20 +501,23 @@ Authorization: Bearer <jwt_token>
 
 ### 5.4 断线重连机制
 
-前端断线重连时的优先级顺序：
+前端重连时只需要记住自己已经消费到的 `last_sequence`：
 
-1. **Redis 缓存**（`message:{id}:events` List）：最近 200 条，响应最快
-2. **DB 查询**（`message_events` 表）：完整历史，Redis Miss 时降级使用
-3. **`completed`/`error` 事件已存在**：直接渲染已完成状态，无需重建流
+1. 调用 `GET /events/stream?after_sequence=<last_sequence>`
+2. 服务端先补齐数据库中大于该序号的所有事件
+3. 若消息仍处于 `queued/running`，继续轮询数据库获取新事件
+4. 若已出现 `completed/error/cancelled` 终态事件且无新数据，关闭 SSE 连接
+
+当前阶段推荐直接用数据库轮询实现增量订阅；如果后期连接数增大，再考虑用 PostgreSQL `LISTEN/NOTIFY` 降低轮询延迟。
 
 ---
 
 ## 6. 前端实现参考
 
 ```typescript
-// 订阅 SSE 事件流
-async function startChat(conversationId: string, message: string) {
-  const response = await fetch(`/api/chat/${conversationId}/messages`, {
+// 1) 发送消息：只负责创建消息和后台任务
+async function startChat(sessionId: string, message: string) {
+  const response = await fetch(`/api/sessions/${sessionId}/messages`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -452,6 +525,22 @@ async function startChat(conversationId: string, message: string) {
     },
     body: JSON.stringify({ message }),
   });
+
+  const accepted = await response.json();
+  return accepted;
+}
+
+// 2) 订阅 SSE：只读取 assistant message 的增量事件
+async function streamMessageEvents(sessionId: string, messageId: string, afterSequence = 0) {
+  const response = await fetch(
+    `/api/sessions/${sessionId}/messages/${messageId}/events/stream?after_sequence=${afterSequence}`,
+    {
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Accept': 'text/event-stream',
+      },
+    }
+  );
 
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
@@ -469,6 +558,21 @@ async function startChat(conversationId: string, message: string) {
         handleEvent(event);
       }
     }
+  }
+}
+
+// 3) 页面恢复时：先拉历史，再从最后一个 sequence 续订
+async function resumeMessage(sessionId: string, messageId: string) {
+  const history = await fetch(
+    `/api/sessions/${sessionId}/messages/${messageId}/events`,
+    { headers: { 'Authorization': `Bearer ${token}` } }
+  ).then((r) => r.json());
+
+  const lastSequence = history.events.at(-1)?.sequence ?? 0;
+  replayHistory(history.events);
+
+  if (!isTerminalEvent(history.events.at(-1))) {
+    await streamMessageEvents(sessionId, messageId, lastSequence);
   }
 }
 
@@ -519,49 +623,61 @@ from app.service.chat_service import ChatService
 import asyncio
 import json
 
-router = APIRouter(prefix="/api/chat", tags=["chat"])
+router = APIRouter(prefix="/api/sessions", tags=["chat"])
 
-@router.post("/{conversation_id}/messages")
+@router.post("/{session_id}/messages", status_code=202)
 async def send_message(
-    conversation_id: uuid.UUID,
+    session_id: uuid.UUID,
     payload: ChatRequestSchema,
     current_user: UserModel = Depends(get_current_user),
     chat_service: ChatService = Depends(get_chat_service),
 ):
-    async def event_generator():
-        queue = asyncio.Queue()
-
-        # 在后台启动 Agent 工作流
-        asyncio.create_task(
-            chat_service.run_workflow(
-                conversation_id=conversation_id,
-                user_id=current_user.id,
-                user_input=payload.message,
-                attachment_ids=payload.attachment_ids or [],
-                event_queue=queue,
-            )
-        )
-
-        # 从 queue 中取事件，双通道：SSE 推送 + DB/Redis 异步持久化
-        sequence = 0
-        while True:
-            event = await queue.get()
-            sequence += 1
-            # 异步写入 DB 和 Redis，不阻塞 SSE 推送
-            asyncio.create_task(
-                chat_service.persist_event(message_id, event, sequence)
-            )
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-            if event["type"] in ("completed", "error"):
-                break
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Connection": "keep-alive",
-        }
+  return await chat_service.create_message_job(
+    session_id=session_id,
+    user_id=current_user.id,
+    user_input=payload.message,
+    attachment_ids=payload.attachment_ids or [],
     )
+
+@router.get("/{session_id}/messages/{message_id}/events/stream")
+async def stream_message_events(
+  session_id: uuid.UUID,
+  message_id: uuid.UUID,
+  after_sequence: int = 0,
+  current_user: UserModel = Depends(get_current_user),
+  chat_service: ChatService = Depends(get_chat_service),
+):
+  async def event_generator():
+    last_sequence = after_sequence
+
+    while True:
+      events = await chat_service.list_events_since(
+        session_id=session_id,
+        message_id=message_id,
+        user_id=current_user.id,
+        after_sequence=last_sequence,
+      )
+
+      for event in events:
+        last_sequence = event["sequence"]
+        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+
+      if await chat_service.is_message_terminal(
+        session_id=session_id,
+        message_id=message_id,
+        user_id=current_user.id,
+      ) and not events:
+        break
+
+      await asyncio.sleep(1)
+
+  return StreamingResponse(
+    event_generator(),
+    media_type="text/event-stream",
+    headers={
+      "Cache-Control": "no-cache",
+      "X-Accel-Buffering": "no",
+      "Connection": "keep-alive",
+    },
+  )
 ```

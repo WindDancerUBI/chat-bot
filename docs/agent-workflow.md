@@ -10,6 +10,8 @@
 3. 执行中若遇到问题，触发 **Re-Plan**，更新剩余步骤
 4. 全部步骤完成后，**Summarizer** 汇总生成最终答案
 
+工作流运行期间，事件会统一写入 PostgreSQL `message_events` 表作为唯一事实来源。后台 worker 与 HTTP / SSE 连接解耦，前端只负责读取历史事件和订阅增量事件。
+
 ---
 
 ## 2. LangGraph 状态定义
@@ -29,14 +31,15 @@ class PlanStep(TypedDict):
 class AgentState(TypedDict):
     # 输入
     user_input: str              # 用户原始输入
-    conversation_id: str         # 会话ID
+    session_id: str         # 会话ID
     message_id: str              # 当前消息ID
-    attachments: list[dict]      # 附件列表 [{name, url, mime_type}]
+    attachments: list[dict]      # 附件列表 [{name, url, mime_type, storage_key, content, summary}]
 
     # 规划
     plan_steps: list[PlanStep]   # 当前计划步骤列表
     current_step_index: int      # 当前执行到第几步（0-based）
     replan_count: int            # 重新规划次数（防止无限循环）
+    message_status: Literal["pending", "queued", "running", "waiting_tool", "completed", "error", "cancelled"]
 
     # 执行历史（用于上下文拼接）
     messages: Annotated[list, add_messages]   # LangChain messages 列表
@@ -49,11 +52,13 @@ class AgentState(TypedDict):
     preview_urls: list[str]      # 本轮执行产生的所有预览 URL（累积）
     final_answer: str | None     # 最终答案
 
-    # 流式推送回调
-    event_queue: object          # asyncio.Queue
-                                 # 每个事件推入后由 ChatService 双通道处理：
-                                 # 1) yield 给 StreamingResponse（SSE 推送）
-                                 # 2) INSERT INTO message_events + LPUSH Redis（持久化）
+    # 任务/事件发布
+    job_id: str                  # workflow_jobs.id
+    worker_id: str | None        # 当前执行 worker 标识
+    event_publisher: object      # 注入的 publish_event() 封装：
+                                 # 1) INSERT 到 message_events
+                                 # 2) 更新 messages.status / workflow_jobs.status
+                                 # 3) 供 SSE 订阅端按 sequence 增量读取
 ```
 
 ---
@@ -129,7 +134,7 @@ async def plan_node(state: AgentState, config: RunnableConfig) -> dict:
     1. 构建规划 Prompt（包含用户输入和附件信息）
     2. 调用 LLM 生成结构化计划
     3. 解析计划步骤，更新 state
-    4. 发送 plan_created 事件到 event_queue
+    4. 发送 plan_created 事件到 event_publisher
     """
     llm = _get_llm(config)  # 从 config 中获取用户配置的 LLM
 
@@ -160,12 +165,12 @@ async def plan_node(state: AgentState, config: RunnableConfig) -> dict:
         for s in plan_data["steps"]
     ]
 
-    # 推送 plan_created 事件
-    await state["event_queue"].put({
+    # 持久化 plan_created 事件，并同步写入 message_steps
+    await state["event_publisher"].publish({
         "type": "plan_created",
         "steps": steps,
         "summary": plan_data.get("summary", ""),
-    })
+    }, status="running")
 
     return {
         "plan_steps": steps,
@@ -178,9 +183,11 @@ async def plan_node(state: AgentState, config: RunnableConfig) -> dict:
 
 **职责**：取当前步骤，用 ReAct 模式调用工具执行，将结果写回 state。
 
-> **事件双通道写入**：节点内所有 `event_queue.put()` 调用由 ChatService 统一拦截处理：
-> - SSE `yield`：实时推送给前端
-> - `persist_event()`：异步写入 `message_events` 表 + Redis List（不阻塞当前节点执行）
+> **事件持久化策略**：节点内所有事件统一交给 `publish_event()` 处理：
+> - 直接 `INSERT` 到 `message_events` 表，作为唯一事件来源
+> - 同步更新 `messages.status` / `workflow_jobs.status`
+> - 对 `plan_created` / `plan_updated` / `step_*` 事件，同步写入或更新 `message_steps`
+> - SSE 订阅端只从数据库按 `sequence` 增量读取，不要求节点感知在线连接
 
 ```python
 # app/agent/nodes/execute_node.py
@@ -211,14 +218,14 @@ async def execute_node(state: AgentState, config: RunnableConfig) -> dict:
     """
     step = state["plan_steps"][state["current_step_index"]]
     llm = _get_llm(config)
-    tools = _get_tools(state, config)  # 包含沙箱工具、搜索工具等
+    tools = _get_tools(state, config)  # 聚合 browser/shell/code/file/attachment 五组工具
 
-    # 更新步骤状态为 running
-    await state["event_queue"].put({
+    # 更新步骤状态为 running，同时同步刷新 plan_steps 快照
+    await state["event_publisher"].publish({
         "type": "step_started",
         "step_index": step["index"],
         "description": step["description"],
-    })
+    }, status="running")
 
     # 构建 ReAct Agent（使用 LangGraph create_react_agent）
     agent = create_react_agent(
@@ -246,7 +253,7 @@ async def execute_node(state: AgentState, config: RunnableConfig) -> dict:
 
     step_result = result["messages"][-1].content
 
-    # 标记步骤完成，推送事件
+    # 标记步骤完成，推送事件，并同步更新 message_steps
     updated_steps = list(state["plan_steps"])
     updated_steps[state["current_step_index"]] = {
         **step,
@@ -254,11 +261,11 @@ async def execute_node(state: AgentState, config: RunnableConfig) -> dict:
         "result": step_result,
     }
 
-    await state["event_queue"].put({
+    await state["event_publisher"].publish({
         "type": "step_completed",
         "step_index": step["index"],
         "result": step_result,
-    })
+    }, status="running")
 
     return {
         "plan_steps": updated_steps,
@@ -298,11 +305,11 @@ async def replan_node(state: AgentState, config: RunnableConfig) -> dict:
     3. 推送 plan_updated 事件
     """
     # ... 调用 LLM 重新规划
-    await state["event_queue"].put({
+    await state["event_publisher"].publish({
         "type": "plan_updated",
         "steps": new_steps,
         "reason": "根据执行情况调整计划",
-    })
+    }, status="running")
     return {
         "plan_steps": completed_steps + new_steps,
         "replan_count": state["replan_count"] + 1,
@@ -336,15 +343,15 @@ async def summarize_node(state: AgentState, config: RunnableConfig) -> dict:
     full_answer = ""
     async for chunk in llm.astream(messages):
         full_answer += chunk.content
-        await state["event_queue"].put({
+        await state["event_publisher"].publish({
             "type": "answer_chunk",
             "content": chunk.content,
-        })
+        }, status="running")
 
-    await state["event_queue"].put({
+    await state["event_publisher"].publish({
         "type": "completed",
         "final_answer": full_answer,
-    })
+    }, status="completed")
 
     return {"final_answer": full_answer}
 ```
@@ -446,20 +453,56 @@ class LLMBuilder:
 
 ---
 
-## 7. 工具列表
+## 7. 工具分层与职责
 
-| 工具名 | 类型 | 说明 |
-|--------|------|------|
-| `run_python` | 沙箱 | 在 E2B 中执行 Python 代码，返回 stdout/stderr |
-| `run_nodejs` | 沙箱 | 在 E2B 中执行 Node.js 代码 |
-| `run_shell` | 沙箱 | 在 E2B 中执行 Shell 命令 |
-| `write_file` | 沙箱 | 在 E2B 沙箱写入文件内容 |
-| `read_file` | 沙箱 | 读取 E2B 沙箱中的文件 |
-| `list_files` | 沙箱 | 列出 E2B 沙箱目录内容 |
-| `start_web_server` | 沙箱 | 在沙箱中启动 HTTP 服务，返回预览 URL |
-| `browse_web` | 沙箱 | 使用 Playwright 在沙箱中访问网页 |
-| `search_web` | 外部 | 通过 Tavily API 进行网页搜索 |
-| `read_attachment` | 内部 | 读取用户上传的附件内容（从 COS/OSS 获取） |
+为降低单文件复杂度并提升 ReAct 工具选择质量，工具按职责拆分为五组：
+
+| 模块 | 工具 | 说明 |
+|------|------|------|
+| `browser_tools` | `search_web` | 在沙箱 Playwright 浏览器中执行公开网页搜索，返回结构化结果 |
+| `browser_tools` | `browse_web` | 打开页面并提取标题、正文、链接 |
+| `browser_tools` | `start_preview_server` | 启动 Web 服务并返回可访问预览 URL |
+| `shell_tools` | `run_shell` | 执行通用 Shell 命令 |
+| `shell_tools` | `ensure_uv` / `ensure_nvm` | 检查运行时管理工具是否存在，不存在则安装 |
+| `shell_tools` | `use_python_version` / `use_node_version` | 安装并切换到目标 Python / Node.js 版本 |
+| `shell_tools` | `get_runtime_versions` | 查看当前运行时版本 |
+| `shell_tools` | `install_python_packages` / `install_node_packages` | 安装项目依赖 |
+| `code_tools` | `run_python` | 在 E2B 中执行 Python 代码，返回 stdout/stderr/results |
+| `code_tools` | `run_nodejs` | 在 E2B 中执行 Node.js 代码 |
+| `file_tools` | `write_file` / `read_sandbox_file` / `list_sandbox_files` | 管理沙箱文件 |
+| `attachment_tools` | `read_attachment` | 读取对象存储中的用户附件内容 |
+| `attachment_tools` | `download_attachment_to_sandbox` | 将对象存储附件下载到沙箱工作目录 |
+| `attachment_tools` | `upload_sandbox_file` / `upload_sandbox_archive` | 将沙箱文件或快照上传到 COS/OSS |
+
+所有工具统一发出 `tool_called` / `tool_result` 事件，事件体内建议包含 `tool_group`、`tool_name`、`step_index`、`status`。
+
+说明：工具调用事件只进入 `message_events`，不再冗余落到 `messages`。前端消息区域直接渲染这些事件。
+
+### 7.1 运行时版本处理规则
+
+当用户在需求中显式指定运行时版本时，ReAct Agent 必须先准备运行时，再执行代码或安装依赖：
+
+1. Python 任务：`ensure_uv()` → `use_python_version("3.12")` → `install_python_packages()` / `run_python()`
+2. Node.js 任务：`ensure_nvm()` → `use_node_version("20")` → `install_node_packages()` / `run_nodejs()`
+
+约束：
+
+- 如果沙箱中没有 `uv` / `nvm`，工具必须先完成安装
+- 如果工具已存在，则直接切换版本，不重复安装
+- 运行时切换结果要以 `tool_result` 事件写入 `message_events`，并更新 `message_status=running`
+
+### 7.2 非多模态 LLM 的附件解析方案
+
+对 DeepSeek 这类非多模态模型，附件不能直接以二进制形式放入 Prompt，推荐采用“先解析、后注入”的链路：
+
+1. ChatService 在进入 Plan Node 前先检测模型能力（是否支持视觉输入）
+2. 文本类附件（txt / md / csv / json / html）直接解码并截断，生成 `content` 与 `summary`
+3. 文档类附件（pdf / docx / xlsx）在沙箱中调用 Python 解析库提取正文、表头和样例数据，再转成结构化摘要
+4. 图片类附件在非多模态模型下优先 OCR；没有 OCR 能力时，仅保留元数据并提示能力限制
+5. 音视频类附件优先转写；无转写能力时回退为“需要用户补充文字描述”
+6. 最终注入 `attachments[].content` / `attachments[].summary`，而不是原始二进制
+
+建议新增事件：`attachment_parsed` / `attachment_parse_failed`，便于前端展示附件预处理进度
 
 ---
 
@@ -485,11 +528,11 @@ class LLMBuilder:
 
 ```python
 # 历史消息注入示例
-history_messages = await load_conversation_history(conversation_id, db)
+history_messages = await load_session_history(session_id, db)
 initial_state = AgentState(
     user_input=new_user_input,
     messages=history_messages,  # 注入历史
-    sandbox_id=await restore_sandbox(conversation_id),  # 恢复沙箱
+    sandbox_id=await restore_sandbox(session_id),  # 恢复沙箱
     ...
 )
 ```

@@ -1,8 +1,11 @@
 # E2B 模板与运行时使用手册
 
+> 当前项目默认方案：**不依赖自定义 E2B 模板**。  
+> 本文档仅作为“后续性能优化时可选启用”的补充说明，用于需要预装依赖、降低冷启动时间的场景。
+
 ## 1. 这份模板解决什么问题
 
-项目根目录的 [e2b.Dockerfile](/Users/winddancer/Documents/Python/agent-study/chat-bot/e2b.Dockerfile) 用来构建 E2B 自定义模板。
+如果未来重新引入 [e2b.Dockerfile](/Users/winddancer/Documents/Python/agent-study/chat-bot/e2b.Dockerfile)，它的作用是构建 E2B 自定义模板。
 
 它的目标不是本地 Docker 运行，而是给 E2B 生成一个可重复使用的沙箱基础环境。当前模板已经预装了以下内容：
 
@@ -13,6 +16,8 @@
 - 一个预热好的 Next.js 模板目录：`/template`
 
 这样做的好处是：后续每次创建新的 E2B sandbox，都不需要重新手工安装 `uv`、`nvm`、`Node.js` 和常用依赖。
+
+但在当前默认方案下，这些能力由沙箱运行时在任务执行阶段按需安装与切换，不强制依赖模板。
 
 ---
 
@@ -72,7 +77,7 @@ npm i -g @e2b/cli
 e2b --help
 ```
 
-项目配置文件里至少需要有以下变量：
+如果启用自定义模板，项目配置文件里至少需要有以下变量：
 
 ```env
 E2B_API_KEY=e2b_xxx
@@ -82,7 +87,7 @@ E2B_TEMPLATE_ID=base
 其中：
 
 - `E2B_API_KEY` 用于服务端创建和连接沙箱
-- `E2B_TEMPLATE_ID` 指定创建沙箱时使用哪个模板
+- `E2B_TEMPLATE_ID` 仅在启用自定义模板时才需要配置
 
 对应代码位置在 [app/lib/config/settings.py](/Users/winddancer/Documents/Python/agent-study/chat-bot/app/lib/config/settings.py) 和 [app/sandbox/e2b_client.py](/Users/winddancer/Documents/Python/agent-study/chat-bot/app/sandbox/e2b_client.py)。
 
@@ -128,15 +133,15 @@ e2b template build --help
 
 构建成功后，记录最终生成的模板名或模板标识，并写回项目配置。
 
-### 3.3 在项目中启用模板
+### 3.3 在项目中启用模板（可选）
 
-把最终可用于创建 sandbox 的模板名或模板标识写入 [.env.dev](/Users/winddancer/Documents/Python/agent-study/chat-bot/.env.dev) 的 `E2B_TEMPLATE_ID`，例如：
+只有在重新启用模板化创建流程时，才需要把最终可用于创建 sandbox 的模板名或模板标识写入 [.env.dev](/Users/winddancer/Documents/Python/agent-study/chat-bot/.env.dev) 的 `E2B_TEMPLATE_ID`，例如：
 
 ```env
 E2B_TEMPLATE_ID=tmpl_xxxxxxxxx
 ```
 
-随后，项目里的 [SandboxClient.create()](/Users/winddancer/Documents/Python/agent-study/chat-bot/app/sandbox/e2b_client.py#L35) 就会自动用这个模板创建沙箱：
+随后，若代码层重新接入模板参数，[SandboxClient.create()](/Users/winddancer/Documents/Python/agent-study/chat-bot/app/sandbox/e2b_client.py#L35) 才会用这个模板创建沙箱：
 
 ```python
 sandbox = await AsyncSandbox.create(
@@ -151,6 +156,7 @@ sandbox = await AsyncSandbox.create(
 - 只对“新创建”的 sandbox 生效
 - 已存在的 sandbox 不会自动切换到新模板
 - 修改了 [e2b.Dockerfile](/Users/winddancer/Documents/Python/agent-study/chat-bot/e2b.Dockerfile) 后，需要重新 build 并更新 `E2B_TEMPLATE_ID`
+- 若项目继续采用“运行时按需安装 uv / nvm”的默认方案，可忽略本节全部内容
 
 ---
 

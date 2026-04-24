@@ -7,7 +7,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .base import Base
 
 if TYPE_CHECKING:
-    from .conversation_model import ConversationModel
+    from .session_model import SessionModel
 
 
 class SandboxSessionModel(Base):
@@ -22,9 +22,9 @@ class SandboxSessionModel(Base):
         comment="记录ID",
     )
 
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
+    session_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("conversations.id", ondelete="CASCADE"),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
         nullable=False,
         unique=True,
         index=True,
@@ -89,8 +89,8 @@ class SandboxSessionModel(Base):
     )
 
     # 关联关系
-    conversation: Mapped["ConversationModel"] = relationship(
-        "ConversationModel",
-        back_populates=None,
+    session: Mapped["SessionModel"] = relationship(
+        "SessionModel",
+        back_populates="sandbox_session",
         lazy="noload",
     )

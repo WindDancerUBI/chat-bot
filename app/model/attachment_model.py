@@ -7,8 +7,8 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .base import Base
 
 if TYPE_CHECKING:
-    from .conversation_model import ConversationModel
     from .message_model import MessageModel
+    from .session_model import SessionModel
 
 
 class AttachmentModel(Base):
@@ -23,9 +23,9 @@ class AttachmentModel(Base):
         comment="附件ID",
     )
 
-    conversation_id: Mapped[uuid.UUID] = mapped_column(
+    session_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("conversations.id", ondelete="CASCADE"),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
         nullable=False,
         index=True,
         comment="所属会话ID",
@@ -85,8 +85,8 @@ class AttachmentModel(Base):
     )
 
     # 关联关系
-    conversation: Mapped["ConversationModel"] = relationship(
-        "ConversationModel",
+    session: Mapped["SessionModel"] = relationship(
+        "SessionModel",
         back_populates=None,
         lazy="noload",
     )

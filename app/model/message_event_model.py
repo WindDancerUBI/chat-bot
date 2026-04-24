@@ -1,7 +1,8 @@
 from datetime import UTC, datetime
 import uuid
 from typing import TYPE_CHECKING, Any
-from sqlalchemy import UUID, DateTime, ForeignKey, Integer, String, text
+
+from sqlalchemy import UUID, BigInteger, DateTime, ForeignKey, String, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -9,17 +10,14 @@ from .base import Base
 
 if TYPE_CHECKING:
     from .message_model import MessageModel
+    from .message_step_model import MessageStepModel
 
 
 class MessageEventModel(Base):
-    """
-    消息事件表：持久化 Agent 执行过程中产生的每条 SSE 事件。
-
-    每条记录与一次 SSE 推送对应，字段 event_data 内容与推送的 JSON 完全一致。
-    通过 sequence 字段保证顺序，支持前端历史回放（方案 B）。
-    """
-
     __tablename__ = "message_events"
+    __table_args__ = (
+        UniqueConstraint("message_id", "sequence", name="uq_message_event_sequence"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -38,10 +36,36 @@ class MessageEventModel(Base):
         comment="所属消息ID",
     )
 
+    step_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("message_steps.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="关联步骤ID（可空）",
+    )
+
     event_type: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
-        comment="事件类型，如 plan_created / tool_called / step_completed / completed",
+        comment="事件类型，如 queued / tool_called / agent_note / step_completed / completed",
+    )
+
+    source: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        comment="事件来源：planner | executor | tool | assistant | system",
+    )
+
+    message_status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        comment="事件产生时的消息状态快照",
+    )
+
+    display_text: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+        comment="中间区域可直接展示的摘要文案",
     )
 
     event_data: Mapped[dict[str, Any]] = mapped_column(
@@ -51,7 +75,7 @@ class MessageEventModel(Base):
     )
 
     sequence: Mapped[int] = mapped_column(
-        Integer,
+        BigInteger,
         nullable=False,
         comment="事件在本条消息内的顺序（从 1 开始单调递增）",
     )
@@ -64,9 +88,13 @@ class MessageEventModel(Base):
         comment="事件写入时间",
     )
 
-    # 反向关联（可选，供 ORM 查询使用）
     message: Mapped["MessageModel"] = relationship(
         "MessageModel",
+        back_populates="events",
+        lazy="noload",
+    )
+    step: Mapped["MessageStepModel | None"] = relationship(
+        "MessageStepModel",
         back_populates="events",
         lazy="noload",
     )

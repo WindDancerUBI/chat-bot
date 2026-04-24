@@ -5,7 +5,7 @@
 | 模块                       | 状态    | 说明                            |
 | -------------------------- | ------- | ------------------------------- |
 | FastAPI 框架 + 生命周期    | ✅ 完成 | `app/main.py`                 |
-| PostgreSQL + Redis 连接    | ✅ 完成 | `app/lib/storage/`            |
+| PostgreSQL 连接            | ✅ 完成 | `app/lib/storage/`            |
 | 统一异常处理 + 响应格式    | ✅ 完成 | `app/lib/handler/`            |
 | 日志系统                   | ✅ 完成 | `app/lib/logger/`             |
 | 用户注册 / 登录 / JWT 认证 | ✅ 完成 | `app/router/user_router.py`   |
@@ -19,11 +19,11 @@
 ## 开发阶段总览
 
 ```
-Phase 1 │ 数据层扩展          │ 1~2天   │ 新增4张表 + Alembic 迁移
+Phase 1 │ 数据层扩展          │ 1~2天   │ 新增7张表 + Alembic 迁移
 Phase 2 │ 对象存储模块        │ 1天     │ COS/OSS 抽象 + 工厂 + 文件上传接口
 Phase 3 │ E2B 沙箱模块        │ 2天     │ 客户端封装 + 快照管理 + 自定义模板
 Phase 4 │ LangGraph Agent 工作流 │ 3~4天 │ 状态定义 + 4个节点 + 工具集
-Phase 5 │ ChatService + SSE   │ 2天     │ 工作流调度 + SSE 事件流路由
+Phase 5 │ ChatService + Worker │ 2天     │ 入队执行 + 后台 worker + SSE 订阅
 Phase 6 │ 会话 & 消息接口     │ 1天     │ 会话列表/历史消息 REST 接口
 Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调优 + 性能
 ```
@@ -32,7 +32,7 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
 
 ## Phase 1：数据层扩展
 
-**目标**：新增 `conversations`、`messages`、`attachments`、`sandbox_sessions` 四张表。
+**目标**：新增 `sessions`、`messages`、`message_steps`、`attachments`、`sandbox_sessions`、`message_events`、`workflow_jobs` 七张表。
 
 **参考**：[architecture.md §5 数据库表设计](./architecture.md)
 
@@ -40,25 +40,33 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
 
 #### 1.1 新增 SQLAlchemy Model
 
-- [X] `app/model/conversation_model.py`
+- [X] `app/model/session_model.py`
 
   ```python
-  # 字段：id, user_id, title, status(idle/running/completed/error)
-  # created_at, updated_at
+  # 字段：id, user_id, title
+  # last_message_at, created_at, updated_at
   ```
 - [X] `app/model/message_model.py`
 
   ```python
-  # 字段：id, conversation_id, role(user/assistant), content(Text)
-  # plan_steps(JSONB), tool_calls(JSONB)
-  # status(pending/running/completed/error)
-  # preview_urls(JSONB, 存储本次执行产生的预览URL列表)
-  # created_at, updated_at
+  # 字段：id, session_id, reply_to_message_id, sequence
+  # role(user/assistant/system), content(Text)
+  # status(created/queued/planning/running/completed/failed/cancelled)
+  # current_step_index, total_steps, error_summary
+  # started_at, finished_at, created_at, updated_at
+  ```
+- [ ] `app/model/message_step_model.py`
+
+  ```python
+  # 字段：id, message_id, step_index
+  # title, description, status(pending/running/completed/failed/skipped)
+  # result_summary
+  # started_at, completed_at, created_at, updated_at
   ```
 - [X] `app/model/attachment_model.py`
 
   ```python
-  # 字段：id, conversation_id, message_id(nullable)
+  # 字段：id, session_id, message_id(nullable)
   # file_name, file_size, mime_type
   # storage_url, storage_key
   # source(upload/sandbox)
@@ -67,7 +75,7 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
 - [X] `app/model/sandbox_session_model.py`
 
   ```python
-  # 字段：id, conversation_id(unique)
+  # 字段：id, session_id(unique)
   # sandbox_id(当前活跃sandbox)
   # snapshot_url, snapshot_key(最新快照)
   # preview_sandbox_id(正在预览的长驻sandbox)
@@ -78,10 +86,22 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
 
   ```python
   # 字段：id, message_id(FK, cascade delete)
-  # event_type(TEXT)  —— plan_created / tool_called / step_completed ...
-  # event_data(JSONB) —— 完整事件 JSON，与 SSE 推送内容一致
-  # sequence(Integer) —— 事件顺序，单调递增
+  # step_id(nullable FK -> message_steps.id)
+  # event_type(TEXT)  —— queued / thinking / agent_note / tool_called / tool_result / step_completed ...
+  # source(TEXT)      —— planner / executor / tool / assistant / system
+  # message_status(TEXT) —— queued / planning / running / completed / failed / cancelled
+  # display_text(TEXT) —— 中间区域可直接展示的摘要
+  # event_data(JSONB) —— 完整事件 JSON，供消息区域直接展示
+  # sequence(BigInteger) —— 事件顺序，单调递增
   # created_at
+  ```
+- [ ] `app/model/workflow_job_model.py`
+
+  ```python
+  # 字段：id, session_id, message_id(unique)
+  # status(queued/running/retrying/completed/failed/cancelled)
+  # attempt, started_at, finished_at
+  # error, created_at, updated_at
   ```
 - [X] 在 `app/model/__init__.py` 中导出所有新 Model（含 `MessageEventModel`）
 
@@ -89,7 +109,7 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
 
 ```bash
 # 生成迁移文件
-uv run alembic revision --autogenerate -m "add_conversations_messages_attachments_sandbox_events"
+uv run alembic revision --autogenerate -m "redesign_session_message_tables"
 
 # 检查生成的迁移文件，确认无误后执行
 uv run alembic upgrade head
@@ -97,10 +117,19 @@ uv run alembic upgrade head
 
 **注意事项**：
 
-- `message_model.py` 中 `plan_steps` / `tool_calls` 用 `JSONB` 类型
-- `conversation_model.py` 中 `user_id` 需要 FK → `users.id`
+- `sessions` 不再保存执行状态；执行状态属于 `messages` / `workflow_jobs`
+- `messages` 是执行聚合根，一条 assistant message 对应自己的步骤和执行过程
+- `message_steps` 是顶部步骤栏的真实数据来源；API 可按需聚合成 `plan_steps`
+- `session_model.py` 中 `user_id` 需要 FK → `users.id`
 - `attachment_model.py` 中 `message_id` 为可空 FK（沙箱快照不绑定消息）
 - `message_event_model.py` 中 `message_id` 需要 `ON DELETE CASCADE`，确保消息删除后事件同步清除
+- `message_event_model.py` 中 `step_id` 可空，用于把事件挂到某个 step 下
+- `message_events` 需要唯一约束 `(message_id, sequence)`，避免并发写入时序冲突
+- `workflow_job_model.py` 中 `message_id` 需要唯一约束，保证一条 assistant 消息只对应一个后台任务
+- `workflow_jobs(session_id)` 需要部分唯一索引，保证同一会话同一时刻最多只有一条活动任务
+- `workflow_jobs` 先只做后台任务状态表，不引入租约字段；异常中的任务可通过启动恢复或巡检任务重置为 `retrying`
+- 同一条 assistant message 的“重试”不保留旧执行残留：先删除该 message 旧的 `message_steps` / `message_events`，再重置 `messages` / `workflow_jobs` 后从 `queued` 重新开始
+- 工具调用不要再冗余保存到 `messages`；消息区统一从 `message_events` 渲染
 
 ---
 
@@ -135,10 +164,10 @@ oss_bucket: str = ""
 
 #### 2.2 新增存储模块
 
-- [ ] `app/storage/__init__.py` — 工厂函数 `get_storage_client()`
-- [ ] `app/storage/base.py` — `ObjectStorage` 抽象接口（upload/download/delete/presigned_url）
-- [ ] `app/storage/cos_storage.py` — 腾讯 COS 实现
-- [ ] `app/storage/oss_storage.py` — 阿里 OSS 实现
+- [X] `app/storage/__init__.py` — 工厂函数 `get_storage_client()`
+- [X] `app/storage/base.py` — `ObjectStorage` 抽象接口（upload/download/delete/presigned_url）
+- [X] `app/storage/cos_storage.py` — 腾讯 COS 实现
+- [X] `app/storage/oss_storage.py` — 阿里 OSS 实现
 
 **注意事项**：
 
@@ -148,7 +177,7 @@ oss_bucket: str = ""
 
 #### 2.3 UploadService
 
-- [ ] `app/service/upload_service.py`
+- [X] `app/service/upload_service.py`
   - `upload_user_file()` — 用户上传附件
   - `upload_sandbox_output()` — 上传沙箱单个产物文件
   - `upload_sandbox_archive()` — 上传沙箱完整快照 tar.gz
@@ -156,10 +185,10 @@ oss_bucket: str = ""
 
 #### 2.4 上传路由
 
-- [ ] `app/router/upload_router.py`
+- [X] `app/router/upload_router.py`
 
   ```
-  POST /api/upload?conversation_id=<uuid>
+  POST /api/upload?session_id=<uuid>
     - 支持多文件：Form 字段 files 可重复，每次最多 10 个
     - 限制：单文件最大 50MB
     - 校验：拒绝 .exe/.sh/.bat 等可执行文件
@@ -168,11 +197,11 @@ oss_bucket: str = ""
   GET /api/upload/{attachment_id}
     - 返回：附件详情 + 预签名下载 URL（有效期 1 小时）
   ```
-- [ ] 在 `app/router/router.py` 中注册 `upload_router`
+- [X] 在 `app/router/router.py` 中注册 `upload_router`
 
 #### 2.5 新增 Schema
 
-- [ ] `app/schema/attachment_schema.py`
+- [X] `app/schema/attachment_schema.py`
   - `AttachmentSchema`（响应体）
   - `AttachmentUploadResponseSchema`
 
@@ -193,8 +222,9 @@ oss_bucket: str = ""
 e2b_api_key: str = ""
 e2b_sandbox_timeout: int = 3600       # 默认1小时
 e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
-e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 ```
+
+默认不依赖自定义模板；当任务明确要求 Python / Node.js 版本时，在沙箱内通过 `uv` / `nvm` 按需安装与切换。
 
 #### 3.2 E2B 客户端封装
 
@@ -204,6 +234,10 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
   - `connect()` — 连接已有沙箱
   - `run_python(code)` — Jupyter 内核执行 Python
   - `run_shell(command, background=False)` — Shell 命令
+  - `ensure_uv()` / `ensure_nvm()` — 检查运行时管理工具，不存在则自动安装
+  - `use_python_version(version)` — 通过 `uv python install` / `uv venv` 切换 Python 版本
+  - `use_node_version(version)` — 通过 `nvm install/use` 切换 Node.js 版本
+  - `get_runtime_versions()` — 返回当前 Python / Node.js / npm / uv 版本信息
   - `write_file(path, content)` — 写入文件
   - `read_file(path)` — 读取文件
   - `list_files(directory)` — 列出目录
@@ -216,62 +250,30 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 #### 3.3 沙箱会话管理器
 
 - [ ] `app/sandbox/snapshot.py` — `SandboxSessionManager` 类
-  - `get_or_create_sandbox(conversation_id)` — 获取/创建/恢复沙箱
-  - `save_snapshot(conversation_id, sandbox, message_id)` — 打包上传快照
-  - `register_preview_sandbox(conversation_id, sandbox_id, url)` — 记录预览沙箱
-  - `keepalive_preview_sandbox(conversation_id)` — 心跳续期
+  - `get_or_create_sandbox(session_id)` — 获取/创建/恢复沙箱
+  - `save_snapshot(session_id, sandbox, message_id)` — 打包上传快照
+  - `register_preview_sandbox(session_id, sandbox_id, url)` — 记录预览沙箱
+  - `keepalive_preview_sandbox(session_id)` — 心跳续期
   - `list_sandbox_files(sandbox)` — 列出产物文件
 
-#### 3.4 自定义 E2B 模板（可选，暂时不用）
+#### 3.4 运行时版本切换策略（默认方案）
 
-- [ ] 在项目根目录创建 `e2b.Dockerfile`：
-
-  ```dockerfile
-  FROM e2bdev/code-interpreter:latest
-
-  SHELL ["/bin/bash", "-lc"]
-
-  ENV NVM_DIR=/usr/local/nvm
-  ENV UV_INSTALL_DIR=/opt/uv
-
-  # Install uv for Python tooling and version management.
-  RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$UV_INSTALL_DIR" UV_NO_MODIFY_PATH=1 sh \
-      && ln -sf "$UV_INSTALL_DIR/uv" /usr/local/bin/uv \
-      && ln -sf "$UV_INSTALL_DIR/uvx" /usr/local/bin/uvx
-
-  # Install nvm and set Node.js 18 as the default runtime with pnpm preinstalled.
-  RUN mkdir -p "$NVM_DIR" \
-      && curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | PROFILE=/dev/null NVM_DIR="$NVM_DIR" bash \
-      && source "$NVM_DIR/nvm.sh" \
-      && nvm install 18 \
-      && nvm alias default 18 \
-      && nvm use 18 \
-      && npm install -g pnpm
-
-  # Load nvm automatically in login shells used by E2B commands.
-  RUN cat > /etc/profile.d/sandbox-runtime.sh <<'EOF'
-  export NVM_DIR=/usr/local/nvm
-  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
-  EOF
-
-  # Preinstall common Python packages used by agent tasks.
-  RUN pip install pandas numpy matplotlib seaborn requests beautifulsoup4 pillow
-
-  # Warm a reusable Next.js template and dependency cache.
-  WORKDIR /template
-  RUN source "$NVM_DIR/nvm.sh" \
-      && nvm use 18 \
-      && npx create-next-app@latest . --typescript --tailwind --eslint \
-          --app --src-dir --import-alias "@/*" --yes \
-      && npm install
-  ```
-- [ ] 执行 `e2b template build` 注册模板，记录 template ID 到 `.env`
+- [ ] 不默认依赖 `e2b.Dockerfile` 或自定义模板，优先保持基础沙箱可用
+- [ ] 当用户要求 `Python 3.12`、`Node 20` 这类显式版本时：
+  - 先检查沙箱中是否存在 `uv` / `nvm`
+  - 若不存在，先安装对应工具
+  - 若已存在，直接切换到目标版本
+- [ ] 约定执行顺序：
+  - Python 任务：`ensure_uv()` → `use_python_version(version)` → `install_python_packages()` / `run_python()`
+  - Node.js 任务：`ensure_nvm()` → `use_node_version(version)` → `install_node_packages()` / `run_nodejs()`
+- [ ] 仅在后续性能优化阶段，才考虑用自定义模板预装常用依赖
 
 **注意事项**：
 
 - E2B API Key 必须在 Settings 中配置，启动时检查非空
 - 预览沙箱（`preview_sandbox_id`）与执行沙箱分开管理
 - 快照打包命令需排除 `node_modules`（避免包过大）：`tar --exclude='*/node_modules' -czf ...`
+- 当任务指定运行时版本时，必须先检查并准备 `uv` / `nvm`，再执行后续命令
 
 ---
 
@@ -287,14 +289,17 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 
 - [ ] `app/agent/__init__.py`
 - [ ] `app/agent/state.py` — `AgentState` TypedDict
-  - `user_input`, `conversation_id`, `message_id`, `attachments`
+  - `user_input`, `session_id`, `message_id`, `attachments`
   - `plan_steps: list[PlanStep]`, `current_step_index`, `replan_count`
   - `messages: Annotated[list, add_messages]`
   - `step_results: Annotated[list, operator.add]`
   - `sandbox_id: str | None`
+  - `message_status: str`（pending / running / waiting_tool / completed / error）
   - `preview_urls: list[str]`（累积所有预览URL）
   - `final_answer: str | None`
-  - `event_queue: object`（asyncio.Queue）
+  - `job_id: str`（当前后台任务 ID）
+  - `worker_id: str | None`（当前执行 worker 标识）
+  - `event_publisher: object`（统一事件发布器，直接写入 `message_events`）
 
 #### 4.2 LLM 构建器
 
@@ -306,28 +311,63 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 #### 4.3 工具集
 
 - [ ] `app/agent/tools/__init__.py`
-- [ ] `app/agent/tools/sandbox_tools.py` — 沙箱工具集
+- [ ] `app/agent/tools/browser_tools.py` — 浏览器相关工具集
 
-  | 工具                        | 说明                    |
-  | --------------------------- | ----------------------- |
-  | `run_python`              | Jupyter 内核执行 Python |
-  | `run_nodejs`              | Shell 执行 node -e      |
-  | `run_shell`               | 通用 Shell 命令         |
-  | `write_file`              | 写入文件到沙箱          |
-  | `read_sandbox_file`       | 读取沙箱文件            |
-  | `list_sandbox_files`      | 列出目录                |
-  | `start_preview_server`    | 启动服务 + 返回预览 URL |
-  | `install_python_packages` | `pip install`         |
-  | `install_node_packages`   | `npm install`         |
+  | 工具                     | 说明 |
+  | ------------------------ | ---- |
+  | `search_web`            | 在沙箱 Playwright 浏览器中执行公开网页搜索 |
+  | `browse_web`            | 打开目标网页并提取标题 / 正文 / 链接 |
+  | `start_preview_server`  | 启动服务 + 返回预览 URL |
 
-  每个工具执行时通过 `event_queue` 推送 `tool_called` / `tool_result` 事件。
-- [ ] `app/agent/tools/search_tools.py`
+- [ ] `app/agent/tools/shell_tools.py` — Shell 与运行时管理工具集
 
-  - `search_web` — Tavily API 搜索
-  - Settings 新增 `tavily_api_key: str = ""`
-- [ ] `app/agent/tools/file_tools.py`
+  | 工具                        | 说明 |
+  | --------------------------- | ---- |
+  | `run_shell`               | 通用 Shell 命令 |
+  | `ensure_uv`               | 检查 / 安装 uv |
+  | `ensure_nvm`              | 检查 / 安装 nvm |
+  | `use_python_version`      | 安装并切换 Python 版本 |
+  | `use_node_version`        | 安装并切换 Node.js 版本 |
+  | `get_runtime_versions`    | 查看当前运行时版本 |
+  | `install_python_packages` | 安装 Python 依赖 |
+  | `install_node_packages`   | 安装 Node.js 依赖 |
 
-  - `read_attachment` — 从 COS/OSS 读取用户上传的附件内容
+- [ ] `app/agent/tools/code_tools.py` — 代码执行工具集
+
+  | 工具           | 说明 |
+  | -------------- | ---- |
+  | `run_python`  | Jupyter 内核执行 Python |
+  | `run_nodejs`  | Shell 执行 node -e |
+
+- [ ] `app/agent/tools/file_tools.py` — 沙箱文件工具集
+
+  | 工具                   | 说明 |
+  | ---------------------- | ---- |
+  | `write_file`          | 写入文件到沙箱 |
+  | `read_sandbox_file`   | 读取沙箱文件 |
+  | `list_sandbox_files`  | 列出目录 |
+
+- [ ] `app/agent/tools/attachment_tools.py` — 附件 / 对象存储工具集
+
+  | 工具                              | 说明 |
+  | --------------------------------- | ---- |
+  | `read_attachment`                | 从 COS/OSS 读取用户上传附件内容 |
+  | `download_attachment_to_sandbox` | 下载附件到沙箱工作目录 |
+  | `upload_sandbox_file`            | 将沙箱产物上传到 COS/OSS |
+  | `upload_sandbox_archive`         | 上传完整快照 tar.gz |
+
+每个工具执行时都通过统一事件发布器推送 `tool_called` / `tool_result`；浏览器搜索不再依赖 Tavily，而是走沙箱内浏览器。
+
+#### 4.3.1 非多模态 LLM 的附件解析方案
+
+当使用 DeepSeek 这类非多模态模型时，不能直接把图片、PDF、表格二进制喂给 LLM，需要先做解析预处理：
+
+- [ ] 增加 `AttachmentParser` 预处理链路，在进入 Plan Node 前完成附件解析
+- [ ] 文本类附件（txt / md / json / csv / html）直接解码为文本，必要时截断并附带摘要
+- [ ] 文档类附件（pdf / docx / xlsx）在沙箱中调用 Python 库提取正文、表头、样例行，再生成结构化摘要
+- [ ] 图片类附件对非多模态 LLM 默认不直接送模；优先 OCR 提取文本，若无法 OCR，则仅提供元数据并提示能力限制
+- [ ] 音视频类附件默认走转写链路；若没有转写能力，则提示用户切换多模态模型或提供文字描述
+- [ ] 解析结果写入 `attachments[].content` / `attachments[].summary`，供 Plan/Execute 节点使用，而不是直接传原始二进制
 
 #### 4.4 Agent 节点
 
@@ -340,16 +380,18 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
   - 步骤数 3~8 个
   - 输出严格 JSON：`{"steps": [...], "summary": "..."}`
   - 推送 `thinking` 事件（调用前）、`plan_created` 事件（完成后）
+  - `plan_created` 后批量 upsert `message_steps`
 - [ ] `app/agent/nodes/execute_node.py` — ReAct 执行节点
 
   - 使用 LangGraph `create_react_agent` 构建 ReAct Agent
-  - 注入 LangChain `CallbackHandler` 捕获工具调用事件 → `event_queue`
+  - 注入 LangChain `CallbackHandler` 捕获工具调用事件 → `event_publisher`
   - 执行失败时 `step.status = "failed"`，触发重新规划
   - 推送 `step_started` / `step_completed` / `step_failed` 事件
+  - 每次步骤状态变化都同步更新 `message_steps`
 - [ ] `app/agent/nodes/replan_node.py` — 重新规划节点
 
   - 基于已完成结果和失败原因，调用 LLM 更新剩余步骤
-  - 推送 `plan_updated` 事件
+  - 推送 `plan_updated` 事件，并重建 `message_steps`
 - [ ] `app/agent/nodes/summarize_node.py` — 总结节点
 
   - 流式生成最终答案，逐 token 推送 `answer_chunk` 事件
@@ -365,9 +407,9 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 
 ---
 
-## Phase 5：ChatService + SSE 路由
+## Phase 5：ChatService + Worker + SSE 订阅
 
-**目标**：将工作流与 HTTP 层连接，实现 SSE 实时事件流。
+**目标**：将“发消息”“后台执行”“事件订阅”解耦，保证用户离开页面后工作流继续运行。
 
 **参考**：[sse-events.md](./sse-events.md)，[api-design.md §4](./api-design.md)
 
@@ -378,71 +420,101 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 - [ ] `app/service/chat_service.py` — `ChatService` 类
 
   ```
-  run_workflow(conversation_id, user_id, message, attachment_ids, event_queue)
+  create_message_job(session_id, user_id, message, attachment_ids)
     ├── 1. 校验用户 LLM 配置是否存在
-    ├── 2. Redis SETNX 加会话运行锁（高效防重入）
+    ├── 2. 查询当前会话是否存在未完成 workflow_jobs（queued/running/retrying），存在则返回 HTTP 409
     ├── 3. 查询附件信息（attachment_ids → AttachmentModel 列表）
-    ├── 4. 更新 conversation.status = "running"
-    ├── 5. 创建 message 记录（role=user + 新 assistant 消息占位）
-    ├── 6. 获取/恢复沙箱（SandboxSessionManager.get_or_create_sandbox）
-    ├── 7. 加载历史消息（用于跨消息上下文）
-    ├── 8. 构建 AgentState，调用 workflow.ainvoke()
-    ├── 9. 工作流结束后：
+    ├── 4. 创建 user message + assistant 占位 message（status=queued）
+    ├── 5. 创建 workflow_jobs 记录（status=queued）
+    ├── 6. 写入初始 queued 事件到 message_events
+    └── 7. 返回 session_id / assistant_message_id / job_id
+
+  publish_event(message_id, event, status)  # 新增方法
+    ├── 1. 计算当前 message 的下一个 sequence（同一 message 只允许一个活跃 worker）
+    ├── 2. INSERT INTO message_events (message_id, event_type, status, event_data, sequence)
+    ├── 3. UPDATE messages.status / updated_at
+    └── 4. 若为终态事件，更新 workflow_jobs.status 与 messages.finished_at
+
+  retry_message(message_id, user_id)  # 新增方法
+    ├── 1. 校验 message.status ∈ failed / cancelled
+    ├── 2. DELETE FROM message_steps WHERE message_id = ?
+    ├── 3. DELETE FROM message_events WHERE message_id = ?
+    ├── 4. 重置 messages.content / status / step / error / started_at / finished_at
+    ├── 5. 重置 workflow_jobs.status=queued，并清空 started_at / finished_at / error
+    └── 6. 重新写入 queued 事件，按第一次发送这条消息重新执行
+
+  retry_message() 额外约束
+    ├── 1. 不创建新的 assistant message，继续复用原 message_id
+    ├── 2. 重试后 message_events.sequence 从 1 重新开始
+    ├── 3. 只保留当前这一次执行轨迹，旧失败事件与旧步骤全部丢弃
+    └── 4. 沙箱恢复基线取当前 session 最近一次成功保存的 snapshot，而不是失败执行留下的临时状态
+  ```
+
+  依赖注入：`get_chat_service(db, sandbox_manager, upload_service, ...)`
+
+#### 5.2 Workflow Worker
+
+- [ ] `app/worker/workflow_worker.py`
+
+  ```
+  poll_and_run(worker_id)
+    ├── 1. SELECT ... FOR UPDATE SKIP LOCKED 抢占 queued/retrying 任务
+    ├── 2. 更新 workflow_jobs.status=running, started_at
+    ├── 3. 加载附件、历史消息、沙箱状态
+    │   └── 若为 retry，则仍按“新的一次执行”加载 session 历史，但不加载该 message 被清空前的旧步骤与旧事件
+    ├── 4. 判断当前 LLM 是否多模态；若不是，则先执行附件解析链路
+    ├── 5. 构建 AgentState（含 job_id / worker_id / event_publisher），调用 workflow.ainvoke()
+    ├── 6. 执行过程中持续刷新 updated_at
+    ├── 7. 工作流结束后：
     │   ├── 保存沙箱快照（save_snapshot）
     │   ├── 将沙箱产物文件记录到 attachments 表
     │   ├── 推送 attachments_uploaded 事件
     │   ├── 更新 message 记录（content=final_answer, status=completed）
-    │   └── 更新 conversation.status = "completed"
-    ├── 10. 异常处理：推送 error 事件，更新状态为 "error"
-    └── 11. finally：释放 Redis 会话运行锁
-
-  persist_event(message_id, event, sequence)  # 新增方法
-    ├── INSERT INTO message_events (message_id, event_type, event_data, sequence)
-    └── LPUSH message:{message_id}:events <event_json>
-          LTRIM message:{message_id}:events 0 199  (保留最近 200 条)
+    │   └── 更新 workflow_jobs.status = completed
+    └── 8. 异常处理：推送 error 事件，更新任务状态为 failed 或 retrying
   ```
 
-  依赖注入：`get_chat_service(db, sandbox_manager, upload_service, redis_client, ...)`
-
-#### 5.2 Chat 路由（SSE）
+#### 5.3 Chat 路由（SSE 订阅）
 
 - [ ] `app/router/chat_router.py`
 
   ```
-  POST /api/conversations/new/messages       # 自动创建会话 + 发消息
-  POST /api/conversations/{id}/messages      # 向已有会话发消息
-  GET  /api/conversations/{id}/messages/{msg_id}/events  # 历史事件回放接口
+  POST /api/sessions/new/messages                         # 自动创建会话 + 入队
+  POST /api/sessions/{id}/messages                        # 向已有会话发消息并入队
+  POST /api/sessions/{id}/messages/{msg_id}/retry         # 重试失败/取消的 assistant message
+  GET  /api/sessions/{id}/messages/{msg_id}/events        # 历史事件回放接口
+  GET  /api/sessions/{id}/messages/{msg_id}/events/stream # SSE 增量订阅
   ```
 
   核心实现：
 
   ```python
-  async def event_generator():
-      queue = asyncio.Queue()
-      # 后台运行工作流
-      task = asyncio.create_task(chat_service.run_workflow(..., event_queue=queue))
-      # 从 queue 取事件 → SSE 格式输出 + 异步持久化
-      sequence = 0
+  async def event_generator(message_id, after_sequence):
+      last_sequence = after_sequence
       while True:
-          event = await asyncio.wait_for(queue.get(), timeout=120)
-          sequence += 1
-          asyncio.create_task(chat_service.persist_event(message_id, event, sequence))
-          yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-          if event["type"] in ("completed", "error"):
+          events = await chat_service.list_events_since(message_id, last_sequence)
+          for event in events:
+              last_sequence = event["sequence"]
+              yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+          if await chat_service.is_message_terminal(message_id) and not events:
               break
+          await asyncio.sleep(1)
 
   return StreamingResponse(event_generator(), media_type="text/event-stream", ...)
   ```
 
-  **防重复请求**：发消息前执行 `Redis SETNX conversation:{id}:lock`，已加锁则返回 HTTP 409。
+  **防重复请求**：发消息前查询当前会话是否存在 `queued/running/retrying` 的 `workflow_jobs`，存在则返回 HTTP 409。
 - [ ] 在 `app/router/router.py` 中注册 `chat_router`
 
-#### 5.3 新增 Schema
+#### 5.4 新增 Schema
 
 - [ ] `app/schema/chat_schema.py` 扩展：
   - `SendMessageSchema`（请求体：message, attachment_ids）
-  - `ConversationSchema`（会话列表响应）
-  - `MessageDetailSchema`（消息详情，含 plan_steps, tool_calls, attachments）
+  - `SendMessageAcceptedSchema`（响应体：session_id, user_message_id, assistant_message_id, job_id）
+  - `RetryMessageAcceptedSchema`（响应体：session_id, assistant_message_id, job_id）
+  - `SessionSchema`（会话列表响应）
+  - `MessageDetailSchema`（消息详情，含 plan_steps, attachments）
+  - `MessageEventsResponseSchema`（消息区域事件时间线响应）
 
 ---
 
@@ -454,28 +526,28 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
 
 ### 任务清单
 
-#### 6.1 ConversationService
+#### 6.1 SessionService
 
-- [ ] `app/service/conversation_service.py`
-  - `list_conversations(user_id)` → 按 `updated_at` 降序
-  - `get_conversation(conversation_id, user_id)` → 含鉴权（只能看自己的）
-  - `create_conversation(user_id, title)` → 创建空会话
-  - `delete_conversation(conversation_id, user_id)` → 级联删除消息、附件
+- [ ] `app/service/session_service.py`
+  - `list_sessions(user_id)` → 按 `updated_at` 降序
+  - `get_session(session_id, user_id)` → 含鉴权（只能看自己的）
+  - `create_session(user_id, title)` → 创建空会话
+  - `delete_session(session_id, user_id)` → 级联删除消息、附件
 
 #### 6.2 MessageService
 
 - [ ] `app/service/message_service.py`
-  - `list_messages(conversation_id, user_id)` → 含附件、预览URL等完整信息
+  - `list_messages(session_id, user_id)` → 含附件、预览URL等完整信息
 
 #### 6.3 路由整合
 
 在 `app/router/chat_router.py` 中补充：
 
 ```
-GET    /api/conversations              # 会话列表
-POST   /api/conversations              # 创建空会话
-DELETE /api/conversations/{id}         # 删除会话（需确认）
-GET    /api/conversations/{id}/messages # 消息历史
+GET    /api/sessions              # 会话列表
+POST   /api/sessions              # 创建空会话
+DELETE /api/sessions/{id}         # 删除会话（需确认）
+GET    /api/sessions/{id}/messages # 消息历史
 ```
 
 ---
@@ -495,7 +567,6 @@ dependencies = [
     # 已有 ...
     "langgraph>=0.2.0",
     "langchain-community>=0.3.0",
-    "tavily-python>=0.5.0",
     "e2b-code-interpreter>=1.0.0",
     "cos-python-sdk-v5>=1.9.0",
     "oss2>=2.18.0",
@@ -506,7 +577,7 @@ dependencies = [
 ```
 
 ```bash
-uv add langgraph langchain-community tavily-python \
+uv add langgraph langchain-community \
        e2b-code-interpreter cos-python-sdk-v5 oss2 \
        python-multipart aiofiles
 ```
@@ -518,7 +589,6 @@ uv add langgraph langchain-community tavily-python \
 ```env
 # E2B
 E2B_API_KEY=e2b_xxxx
-E2B_TEMPLATE_ID=base
 
 # 对象存储
 STORAGE_BACKEND=cos
@@ -526,9 +596,6 @@ COS_SECRET_ID=AKIDxxxx
 COS_SECRET_KEY=xxxx
 COS_REGION=ap-shanghai
 COS_BUCKET=chat-bot-files-xxxx
-
-# Tavily 搜索
-TAVILY_API_KEY=tvly-xxxx
 ```
 
 #### 7.3 端到端测试场景
@@ -542,6 +609,7 @@ TAVILY_API_KEY=tvly-xxxx
 | Next.js 项目创建 + 预览         | npm install → dev → 预览 URL |
 | 用户发第二条消息（继续修改）    | 沙箱快照恢复，文件仍存在       |
 | 上传 CSV → Agent 分析并绘图    | 附件读取 + Python 执行         |
+| 用户关闭页面后重新登录          | 历史消息可见，events 可按 sequence 回放 |
 | LLM 未配置时发消息              | HTTP 400 错误响应              |
 | 工作流执行中重复发消息          | HTTP 409 冲突响应              |
 
@@ -561,7 +629,7 @@ TAVILY_API_KEY=tvly-xxxx
   tar --exclude='*/node_modules' --exclude='*/__pycache__' \
       --exclude='*.pyc' -czf /tmp/snapshot.tar.gz -C /home/user .
   ```
-- [ ] SSE 连接断开检测：客户端断开时，通过 `request.is_disconnected()` 取消后台工作流 Task
+- [ ] SSE 订阅断开只结束当前连接，不取消后台 job；客户端重连时通过 `after_sequence` 续读事件
 
 ---
 
@@ -588,6 +656,6 @@ Phase 2 和 Phase 3 可**并行开发**（相互独立，在 Phase 4 前完成�
 | E2B 沙箱启动慢（10~30s）    | 高   | 自定义模板预装依赖；在 SSE 推送 `thinking` 事件告知用户 |
 | Next.js npm install 超时    | 中   | 自定义模板预缓存 node_modules；设置 E2B timeout ≥ 3600s  |
 | LLM 输出 Plan JSON 格式错误 | 中   | 使用 `with_structured_output` 或重试解析；最多重试3次   |
-| SSE 连接中途断开            | 中   | 前端断开时取消 Task；工作流结果写入 DB，可查消息历史恢复  |
+| SSE 连接中途断开            | 中   | 不取消后台任务；前端重连后按 `after_sequence` 补齐事件 |
 | COS/OSS 上传失败            | 低   | 重试3次；失败不影响消息完成，仅记录错误日志               |
 | 沙箱快照 tar.gz 过大        | 低   | 排除 node_modules；限制最大 500MB                         |

@@ -222,25 +222,47 @@ e2b_template_id: str = "base"         # 自定义模板ID，默认用base
   - `keepalive_preview_sandbox(conversation_id)` — 心跳续期
   - `list_sandbox_files(sandbox)` — 列出产物文件
 
-#### 3.4 自定义 E2B 模板（Next.js 加速）
+#### 3.4 自定义 E2B 模板（可选，暂时不用）
 
 - [ ] 在项目根目录创建 `e2b.Dockerfile`：
 
   ```dockerfile
   FROM e2bdev/code-interpreter:latest
 
-  # 安装 Node.js 18
-  RUN curl -fsSL https://deb.nodesource.com/setup_18.x | bash - \
-      && apt-get install -y nodejs \
+  SHELL ["/bin/bash", "-lc"]
+
+  ENV NVM_DIR=/usr/local/nvm
+  ENV UV_INSTALL_DIR=/opt/uv
+
+  # Install uv for Python tooling and version management.
+  RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$UV_INSTALL_DIR" UV_NO_MODIFY_PATH=1 sh \
+      && ln -sf "$UV_INSTALL_DIR/uv" /usr/local/bin/uv \
+      && ln -sf "$UV_INSTALL_DIR/uvx" /usr/local/bin/uvx
+
+  # Install nvm and set Node.js 18 as the default runtime with pnpm preinstalled.
+  RUN mkdir -p "$NVM_DIR" \
+      && curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | PROFILE=/dev/null NVM_DIR="$NVM_DIR" bash \
+      && source "$NVM_DIR/nvm.sh" \
+      && nvm install 18 \
+      && nvm alias default 18 \
+      && nvm use 18 \
       && npm install -g pnpm
 
-  # 预装常用 Python 包
+  # Load nvm automatically in login shells used by E2B commands.
+  RUN cat > /etc/profile.d/sandbox-runtime.sh <<'EOF'
+  export NVM_DIR=/usr/local/nvm
+  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+  EOF
+
+  # Preinstall common Python packages used by agent tasks.
   RUN pip install pandas numpy matplotlib seaborn requests beautifulsoup4 pillow
 
-  # 预创建 Next.js 模板并缓存 node_modules
+  # Warm a reusable Next.js template and dependency cache.
   WORKDIR /template
-  RUN npx create-next-app@latest . --typescript --tailwind --eslint \
-      --app --src-dir --import-alias "@/*" --yes \
+  RUN source "$NVM_DIR/nvm.sh" \
+      && nvm use 18 \
+      && npx create-next-app@latest . --typescript --tailwind --eslint \
+          --app --src-dir --import-alias "@/*" --yes \
       && npm install
   ```
 - [ ] 执行 `e2b template build` 注册模板，记录 template ID 到 `.env`

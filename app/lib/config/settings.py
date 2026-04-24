@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     oss_endpoint: str = "oss-cn-shanghai.aliyuncs.com"
     oss_bucket: str = ""
 
+    # E2B 沙箱配置
+    e2b_api_key: str = ""
+    e2b_sandbox_timeout: int = 3600
+    e2b_preview_max_keepalive: int = 7200
+
     model_config = SettingsConfigDict(
         env_file=os.getenv("ENV_FILE", ".env"),
         env_file_encoding="utf-8",

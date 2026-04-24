@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+import importlib
+from types import SimpleNamespace
+
+import pytest
+
+plan_node_module = importlib.import_module("app.agent.nodes.plan_node")
+execute_node_module = importlib.import_module("app.agent.nodes.execute_node")
+replan_node_module = importlib.import_module("app.agent.nodes.replan_node")
+summarize_node_module = importlib.import_module("app.agent.nodes.summarize_node")
+from test.phase4_helpers import (
+    FakeEventPublisher,
+    FakeSandbox,
+    FakeSandboxManager,
+    make_attachment,
+    make_plan_step,
+    make_state,
+    make_step_result,
+)
+
+
+class _FakeStructuredLLM:
+    def __init__(self, result) -> None:
+        self._result = result
+
+    async def ainvoke(self, _messages):
+        return self._result
+
+
+class _FakeStreamingLLM:
+    def __init__(self, chunks: list[str]) -> None:
+        self._chunks = chunks
+
+    async def astream(self, _messages):
+        for chunk in self._chunks:
+            yield SimpleNamespace(content=chunk)
+
+
+class _FakeReactAgent:
+    def __init__(self, *, text: str | None = None, error: Exception | None = None) -> None:
+        self._text = text
+        self._error = error
+
+    async def ainvoke(self, _payload):
+        if self._error is not None:
+            raise self._error
+        return {"messages": [SimpleNamespace(content=self._text)]}
+
+
+@pytest.mark.asyncio
+async def test_plan_node_publishes_thinking_and_plan_created(monkeypatch) -> None:
+    class _FakeAttachmentParser:
+        def __init__(self, _storage) -> None:
+            pass
+
+        async def enrich_contexts(self, attachments, *, multimodal_enabled: bool):
+            assert multimodal_enabled is False
+            return [
+                {**attachments[0], "summary": "notes.txt 文本摘要：这是解析后的内容", "content": "这是解析后的内容"}
+            ]
+
+    result = SimpleNamespace(
+        summary="先初始化项目，再安装依赖并启动预览",
+        steps=[
+            SimpleNamespace(title="初始化项目", description="创建 React/Vite 工程"),
+            SimpleNamespace(title="启动预览", description="安装依赖并返回 preview_url"),
+        ],
+    )
+    monkeypatch.setattr(plan_node_module, "AttachmentParser", _FakeAttachmentParser)
+    monkeypatch.setattr(
+        plan_node_module.LLMBuilder,
+        "build_structured",
+        lambda _cfg, _schema: _FakeStructuredLLM(result),
+    )
+
+    publisher = FakeEventPublisher()
+    state = make_state(
+        attachments=[make_attachment()],
+        event_publisher=publisher,
+    )
+
+    output = await plan_node_module.plan_node(state)
+
+    assert output["message_status"] == "running"
+    assert len(output["plan_steps"]) == 2
+    assert publisher.events[0]["event"]["type"] == "thinking"
+    assert publisher.events[1]["event"]["type"] == "plan_created"
+    assert publisher.replaced_plans[0][0]["description"] == "创建 React/Vite 工程"
+    assert output["attachments"][0]["content"] == "这是解析后的内容"
+
+
+@pytest.mark.asyncio
+async def test_execute_node_completes_step_and_advances(monkeypatch) -> None:
+    sandbox = FakeSandbox("sandbox-success")
+    monkeypatch.setattr(execute_node_module.LLMBuilder, "build", lambda _cfg: object())
+    monkeypatch.setattr(execute_node_module, "build_tools", lambda _context: ["fake-tool"])
+    monkeypatch.setattr(
+        execute_node_module,
+        "create_react_agent",
+        lambda **_kwargs: _FakeReactAgent(text="步骤执行完成，预览已启动"),
+    )
+
+    publisher = FakeEventPublisher()
+    state = make_state(
+        plan_steps=[make_plan_step(1, "安装依赖并启动预览", title="启动预览")],
+        preview_urls=["https://preview.example.com"],
+        sandbox_manager=FakeSandboxManager(sandbox),
+        event_publisher=publisher,
+    )
+
+    output = await execute_node_module.execute_node(state)
+
+    assert output["current_step_index"] == 1
+    assert output["plan_steps"][0]["status"] == "completed"
+    assert output["sandbox_id"] == "sandbox-success"
+    assert output["step_results"][0]["result_summary"] == "步骤执行完成，预览已启动"
+    assert publisher.events[0]["event"]["type"] == "step_started"
+    assert publisher.events[1]["event"]["type"] == "step_completed"
+    assert publisher.synced_steps[-1]["step"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_execute_node_marks_step_failed_when_agent_errors(monkeypatch) -> None:
+    sandbox = FakeSandbox("sandbox-failed")
+    monkeypatch.setattr(execute_node_module.LLMBuilder, "build", lambda _cfg: object())
+    monkeypatch.setattr(execute_node_module, "build_tools", lambda _context: ["fake-tool"])
+    monkeypatch.setattr(
+        execute_node_module,
+        "create_react_agent",
+        lambda **_kwargs: _FakeReactAgent(error=RuntimeError("npm install failed")),
+    )
+
+    publisher = FakeEventPublisher()
+    state = make_state(
+        plan_steps=[make_plan_step(1, "安装依赖", title="安装依赖")],
+        sandbox_manager=FakeSandboxManager(sandbox),
+        event_publisher=publisher,
+    )
+
+    output = await execute_node_module.execute_node(state)
+
+    assert output["current_error"] == "npm install failed"
+    assert output["plan_steps"][0]["status"] == "failed"
+    assert output["sandbox_id"] == "sandbox-failed"
+    assert publisher.events[-1]["event"]["type"] == "step_failed"
+    assert publisher.synced_steps[-1]["step"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_replan_node_rebuilds_remaining_steps(monkeypatch) -> None:
+    result = SimpleNamespace(
+        summary="补充重新安装依赖和重启预览步骤",
+        steps=[
+            SimpleNamespace(title="重新安装依赖", description="再次执行 npm install"),
+            SimpleNamespace(title="重新启动预览", description="执行 npm run dev 并校验 preview_url"),
+        ],
+    )
+    monkeypatch.setattr(
+        replan_node_module.LLMBuilder,
+        "build_structured",
+        lambda _cfg, _schema: _FakeStructuredLLM(result),
+    )
+
+    publisher = FakeEventPublisher()
+    state = make_state(
+        plan_steps=[
+            make_plan_step(1, "创建项目", status="completed", result_summary="项目已创建"),
+            make_plan_step(2, "安装依赖", status="failed", result_summary="npm install failed"),
+        ],
+        current_step_index=1,
+        replan_count=0,
+        current_error="npm install failed",
+        step_results=[make_step_result(1, "项目已创建")],
+        event_publisher=publisher,
+    )
+
+    output = await replan_node_module.replan_node(state)
+
+    assert output["replan_count"] == 1
+    assert output["current_step_index"] == 1
+    assert len(output["plan_steps"]) == 3
+    assert output["plan_steps"][1]["description"] == "再次执行 npm install"
+    assert publisher.events[-1]["event"]["type"] == "plan_updated"
+    assert publisher.replaced_plans[-1][-1]["description"] == "执行 npm run dev 并校验 preview_url"
+
+
+@pytest.mark.asyncio
+async def test_summarize_node_streams_answer_chunks_and_completes(monkeypatch) -> None:
+    monkeypatch.setattr(
+        summarize_node_module.LLMBuilder,
+        "build",
+        lambda _cfg, streaming=False: _FakeStreamingLLM(["网站已生成。", "请访问 https://preview.example.com"]),
+    )
+
+    publisher = FakeEventPublisher()
+    state = make_state(
+        plan_steps=[
+            make_plan_step(1, "创建项目", status="completed", result_summary="完成"),
+            make_plan_step(2, "启动预览", status="completed", result_summary="preview 已返回"),
+        ],
+        preview_urls=["https://preview.example.com"],
+        event_publisher=publisher,
+    )
+
+    output = await summarize_node_module.summarize_node(state)
+
+    assert output["message_status"] == "completed"
+    assert output["final_answer"] == "网站已生成。请访问 https://preview.example.com"
+    assert publisher.answer_chunks == ["网站已生成。", "请访问 https://preview.example.com"]
+    assert publisher.events[-1]["event"]["type"] == "completed"

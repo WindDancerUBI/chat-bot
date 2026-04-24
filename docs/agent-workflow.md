@@ -31,7 +31,7 @@ class PlanStep(TypedDict):
 class AgentState(TypedDict):
     # 输入
     user_input: str              # 用户原始输入
-    session_id: str         # 会话ID
+    session_id: str              # 会话ID
     message_id: str              # 当前消息ID
     attachments: list[dict]      # 附件列表 [{name, url, mime_type, storage_key, content, summary}]
 
@@ -39,11 +39,11 @@ class AgentState(TypedDict):
     plan_steps: list[PlanStep]   # 当前计划步骤列表
     current_step_index: int      # 当前执行到第几步（0-based）
     replan_count: int            # 重新规划次数（防止无限循环）
-    message_status: Literal["pending", "queued", "running", "waiting_tool", "completed", "error", "cancelled"]
+    message_status: Literal["queued", "planning", "running", "completed", "failed", "cancelled"]
 
     # 执行历史（用于上下文拼接）
     messages: Annotated[list, add_messages]   # LangChain messages 列表
-    step_results: Annotated[list[str], operator.add]  # 每步结果累积
+    step_results: Annotated[list[dict], operator.add]  # 每步结果累积
 
     # 沙箱
     sandbox_id: str | None       # 当前 E2B sandbox ID
@@ -54,7 +54,6 @@ class AgentState(TypedDict):
 
     # 任务/事件发布
     job_id: str                  # workflow_jobs.id
-    worker_id: str | None        # 当前执行 worker 标识
     event_publisher: object      # 注入的 publish_event() 封装：
                                  # 1) INSERT 到 message_events
                                  # 2) 更新 messages.status / workflow_jobs.status

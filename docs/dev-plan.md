@@ -279,39 +279,58 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 ## Phase 4：LangGraph Agent 工作流
 
-**目标**：实现完整的 Plan → Execute → (Re-Plan) → Summarize 工作流，含所有工具。
+**目标**：围绕单条 assistant message 实现一次完整的 Plan → Execute → (Re-Plan) → Summarize 执行闭环，并把步骤栏、事件流、网站预览都接到当前的 `message_steps` / `message_events` / `sandbox_sessions` 架构上。
 
 **参考**：[agent-workflow.md](./agent-workflow.md)
+
+### 实施原则
+
+- Phase 4 只负责“一次 message 执行”，不引入 LangGraph runtime checkpoint/resume
+- 重试不是 Phase 4 的职责；Phase 5 会先清空旧的 `message_steps` / `message_events`，再把同一条 message 当第一次执行重新进入 Phase 4
+- 所有节点和工具事件统一通过 `event_publisher` 写入 `message_events`，步骤栏状态统一同步到 `message_steps`
+- GUI、网站、数据看板、小游戏、管理后台等前端任务默认按 Web 交付，优先产出可预览结果
+- 跨消息“记忆”来自 session 历史消息和沙箱快照恢复，而不是单独的 memory 模块
 
 ### 任务清单
 
 #### 4.1 状态定义
 
 - [ ] `app/agent/__init__.py`
-- [ ] `app/agent/state.py` — `AgentState` TypedDict
-  - `user_input`, `session_id`, `message_id`, `attachments`
-  - `plan_steps: list[PlanStep]`, `current_step_index`, `replan_count`
-  - `messages: Annotated[list, add_messages]`
-  - `step_results: Annotated[list, operator.add]`
-  - `sandbox_id: str | None`
-  - `message_status: str`（pending / running / waiting_tool / completed / error）
-  - `preview_urls: list[str]`（累积所有预览URL）
-  - `final_answer: str | None`
-  - `job_id: str`（当前后台任务 ID）
-  - `worker_id: str | None`（当前执行 worker 标识）
-  - `event_publisher: object`（统一事件发布器，直接写入 `message_events`）
+- [ ] `app/agent/state.py` — 定义 `PlanStep`、`StepResult`、`AttachmentContext`、`AgentState`
+  - 输入：`user_input`、`session_id`、`message_id`、`job_id`、`attachments`
+  - 规划：`plan_steps`、`current_step_index`、`replan_count`
+  - 上下文：`messages: Annotated[list, add_messages]`、`step_results: Annotated[list[dict], operator.add]`
+  - 执行环境：`sandbox_id: str | None`
+  - 状态：`message_status` 统一使用 `queued / planning / running / completed / failed / cancelled`
+  - 输出：`preview_urls: list[str]`、`final_answer: str | None`
+  - 发布器：`event_publisher`（唯一事件出口，负责写入 `message_events` 并同步更新 `message_steps` / `messages` / `workflow_jobs`）
+  - 约束：不再保留 `worker_id`、`waiting_tool`、`error` 这类与当前消息状态模型不一致的字段
+
+**注意事项**：
+
+- `attachments` 必须是“解析后可直接给 LLM 使用”的上下文对象，而不是原始二进制
+- `messages` 进入工作流前由 ChatService 注入 session 历史消息，用于跨消息延续上下文
+- `preview_urls` 用于聚合本轮执行中产生的所有可访问预览地址，最终由总结节点和接口层返回
 
 #### 4.2 LLM 构建器
 
-- [ ] `app/agent/builder.py` — `LLMBuilder.build(llm_config: dict) → ChatOpenAI`
-  - 统一用 `ChatOpenAI`（base_url 参数支持任意 OpenAI 兼容接口）
-  - `streaming=True` 以支持流式输出
-  - 提供 `get_llm_from_db(user_id, db)` 异步便捷函数
+- [ ] `app/agent/builder.py` — `LLMBuilder` 与模型能力封装
+  - `build(llm_config: dict) -> ChatOpenAI`：统一构建普通对话模型
+  - `build_structured(llm_config: dict, schema)`：供 plan/replan 节点做结构化输出
+  - `get_llm_from_db(user_id, db)`：从用户配置读取并构建模型
+  - `detect_capabilities(llm_config)`：至少区分是否支持多模态输入
+  - `streaming=True` 仅用于总结节点与需要 token 级输出的场景
+
+**注意事项**：
+
+- Plan/Re-Plan 节点优先使用结构化输出，避免手写 JSON 解析脆弱性
+- 非多模态模型进入工作流前必须先走附件解析，不直接吃原始图片/PDF/表格二进制
+- LLM 构建器不负责 session 历史加载；历史消息由 ChatService 注入 `AgentState.messages`
 
 #### 4.3 工具集
 
 - [ ] `app/agent/tools/__init__.py`
-- [ ] `app/agent/tools/browser_tools.py` — 浏览器相关工具集
+- [ ] `app/agent/tools/browser_tools.py` — 浏览器与网页预览工具集
 
   | 工具                     | 说明 |
   | ------------------------ | ---- |
@@ -358,6 +377,12 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 每个工具执行时都通过统一事件发布器推送 `tool_called` / `tool_result`；浏览器搜索不再依赖 Tavily，而是走沙箱内浏览器。
 
+**补充要求**：
+
+- `tool_called` / `tool_result` 事件体至少包含 `tool_group`、`tool_name`、`step_index`、`status`
+- `start_preview_server` 成功后除了写入 `message_events`，还要把 URL 累加到 `preview_urls`
+- 网站应用类任务中，Node.js 相关工具必须支持 `npm install` / `pnpm install` / `npm run dev` / `npm run build` 这类标准流程
+
 #### 4.3.1 非多模态 LLM 的附件解析方案
 
 当使用 DeepSeek 这类非多模态模型时，不能直接把图片、PDF、表格二进制喂给 LLM，需要先做解析预处理：
@@ -369,33 +394,46 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 - [ ] 音视频类附件默认走转写链路；若没有转写能力，则提示用户切换多模态模型或提供文字描述
 - [ ] 解析结果写入 `attachments[].content` / `attachments[].summary`，供 Plan/Execute 节点使用，而不是直接传原始二进制
 
+#### 4.3.2 Web 应用任务默认执行路径
+
+当用户目标是网站、网页应用、管理后台、数据看板、小游戏、落地页时，Phase 4 默认按“可运行 Web 产物”处理：
+
+- [ ] Plan Node 识别任务类型并优先规划 Web 方案
+- [ ] 若用户明确要求 `Next.js`，优先按 Next.js 执行；若明确要求 `React`，优先按 React/Vite 执行；仅简单静态页面才退化为 HTML/CSS/JS
+- [ ] Execute Node 对这类任务的常见步骤要覆盖：准备 Node 运行时 → 初始化项目/写入文件 → 安装依赖 → 启动开发服务器或构建 → 获取预览 URL
+- [ ] 如果 `npm install`、`pnpm install`、构建或预览启动失败，要以 `step_failed` 进入 replan，而不是静默跳过
+- [ ] 总结节点要把预览地址、运行方式和关键产物文件明确写入最终回答
+
 #### 4.4 Agent 节点
 
 - [ ] `app/agent/nodes/__init__.py`
 - [ ] `app/agent/nodes/plan_node.py` — Plan Agent 节点
 
-  System Prompt 关键规则：
+  System Prompt / 节点职责：
 
-  - 代码/游戏类任务优先规划 Web 实现路径（HTML+JS 或 Web 框架）
-  - 步骤数 3~8 个
-  - 输出严格 JSON：`{"steps": [...], "summary": "..."}`
-  - 推送 `thinking` 事件（调用前）、`plan_created` 事件（完成后）
-  - `plan_created` 后批量 upsert `message_steps`
+  - 代码/游戏/GUI/网站类任务优先规划 Web 实现路径（HTML+JS / React / Next.js / Vite）
+  - 步骤数控制在 3~8 个
+  - 输出结构化步骤和整体摘要
+  - 调用前推送 `thinking`，完成后推送 `plan_created`
+  - `plan_created` 后覆盖写入 `message_steps`
+  - 如果任务需要可视化交付，规划里必须包含“生成可预览结果”相关步骤
 - [ ] `app/agent/nodes/execute_node.py` — ReAct 执行节点
 
-  - 使用 LangGraph `create_react_agent` 构建 ReAct Agent
-  - 注入 LangChain `CallbackHandler` 捕获工具调用事件 → `event_publisher`
-  - 执行失败时 `step.status = "failed"`，触发重新规划
-  - 推送 `step_started` / `step_completed` / `step_failed` 事件
-  - 每次步骤状态变化都同步更新 `message_steps`
+  - 使用 LangGraph `create_react_agent` 构建带工具的执行 Agent
+  - 注入 LangChain `CallbackHandler` 捕获 `tool_called` / `tool_result`
+  - 执行开始推送 `step_started`，完成推送 `step_completed`，异常推送 `step_failed`
+  - 每次步骤状态变化都同步刷新 `message_steps`
+  - 当步骤涉及 Node.js / 网站运行时，必须显式准备运行时、安装依赖并启动预览，而不是只生成代码文本
 - [ ] `app/agent/nodes/replan_node.py` — 重新规划节点
 
-  - 基于已完成结果和失败原因，调用 LLM 更新剩余步骤
-  - 推送 `plan_updated` 事件，并重建 `message_steps`
+  - 基于失败步骤、最近的工具输出和错误摘要，只更新剩余步骤
+  - 推送 `plan_updated` 事件，并重建未完成部分的 `message_steps`
+  - 针对网站任务，replan 要能聚焦依赖安装失败、构建错误、预览服务未启动等常见问题
 - [ ] `app/agent/nodes/summarize_node.py` — 总结节点
 
   - 流式生成最终答案，逐 token 推送 `answer_chunk` 事件
-  - 完成后推送 `completed` 事件
+  - 如果本轮存在 `preview_urls`，必须在答案中说明如何访问预览
+  - 完成后推送 `completed` 事件，并返回 `final_answer`
 
 #### 4.5 工作流组装
 
@@ -405,11 +443,25 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   - `build_workflow() → CompiledStateGraph` — 组装完整 StateGraph
   - 全局单例 `_workflow = None`，通过 `get_workflow()` 获取
 
+**执行约束**：
+
+- `replan_count < 3`，超过后直接进入总结节点，避免无限循环
+- Phase 4 不负责清理重试残留；进入工作流前默认 `message_steps` / `message_events` 已经由 Phase 5 准备好
+- 进入工作流时默认已经拿到 session 历史消息和沙箱恢复基线；Phase 4 只消费这些上下文，不负责决定重试清理策略
+
+#### 4.6 Phase 4 验收点
+
+- [ ] 普通问答任务可以稳定输出 `plan_created` → `step_completed` → `completed`
+- [ ] 带附件任务在非多模态模型下可以先解析，再进入计划与执行
+- [ ] 网站应用任务可以生成可运行产物，并返回至少一个可访问的 `preview_url`
+- [ ] `plan_updated` 路径可覆盖构建失败、依赖安装失败、预览不可访问等常见错误
+- [ ] 所有工具调用都只进入 `message_events`，步骤栏状态完全由 `message_steps` 驱动
+
 ---
 
 ## Phase 5：ChatService + Worker + SSE 订阅
 
-**目标**：将“发消息”“后台执行”“事件订阅”解耦，保证用户离开页面后工作流继续运行。
+**目标**：将“发消息”“后台执行”“重试清残留”“事件订阅”“网站预览回传”解耦，保证用户离开页面后工作流继续运行，同时让失败消息可以按同一条 message 从头重跑。
 
 **参考**：[sse-events.md](./sse-events.md)，[api-design.md §4](./api-design.md)
 
@@ -422,57 +474,77 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   ```
   create_message_job(session_id, user_id, message, attachment_ids)
     ├── 1. 校验用户 LLM 配置是否存在
-    ├── 2. 查询当前会话是否存在未完成 workflow_jobs（queued/running/retrying），存在则返回 HTTP 409
-    ├── 3. 查询附件信息（attachment_ids → AttachmentModel 列表）
-    ├── 4. 创建 user message + assistant 占位 message（status=queued）
-    ├── 5. 创建 workflow_jobs 记录（status=queued）
-    ├── 6. 写入初始 queued 事件到 message_events
-    └── 7. 返回 session_id / assistant_message_id / job_id
+    ├── 2. 若 session_id = "new"，先创建 session
+    ├── 3. 查询当前 session 是否存在未完成 workflow_jobs（queued/running/retrying），存在则返回 HTTP 409
+    ├── 4. 查询附件信息（attachment_ids → AttachmentModel 列表）
+    ├── 5. 创建 user message + assistant 占位 message（status=queued）
+    ├── 6. 创建 workflow_jobs 记录（status=queued）
+    ├── 7. 更新 sessions.last_message_at，必要时生成默认标题
+    ├── 8. 写入初始 queued 事件到 message_events
+    └── 9. 返回 session_id / user_message_id / assistant_message_id / job_id
 
   publish_event(message_id, event, status)  # 新增方法
     ├── 1. 计算当前 message 的下一个 sequence（同一 message 只允许一个活跃 worker）
-    ├── 2. INSERT INTO message_events (message_id, event_type, status, event_data, sequence)
-    ├── 3. UPDATE messages.status / updated_at
-    └── 4. 若为终态事件，更新 workflow_jobs.status 与 messages.finished_at
+    ├── 2. INSERT INTO message_events (message_id, step_id, event_type, source, message_status, display_text, event_data, sequence)
+    ├── 3. 按事件类型同步更新 message_steps（plan_created / plan_updated / step_*）
+    ├── 4. UPDATE messages.status / current_step_index / total_steps / updated_at
+    └── 5. 若为终态事件，更新 workflow_jobs.status / messages.finished_at / sessions.last_message_at
 
   retry_message(message_id, user_id)  # 新增方法
-    ├── 1. 校验 message.status ∈ failed / cancelled
-    ├── 2. DELETE FROM message_steps WHERE message_id = ?
-    ├── 3. DELETE FROM message_events WHERE message_id = ?
-    ├── 4. 重置 messages.content / status / step / error / started_at / finished_at
-    ├── 5. 重置 workflow_jobs.status=queued，并清空 started_at / finished_at / error
-    └── 6. 重新写入 queued 事件，按第一次发送这条消息重新执行
+    ├── 1. 校验该 message 属于当前用户，且 role=assistant，status ∈ failed / cancelled
+    ├── 2. 查询当前 session 是否存在未完成 workflow_jobs（queued/running/retrying），存在则返回 HTTP 409
+    ├── 3. DELETE FROM message_steps WHERE message_id = ?
+    ├── 4. DELETE FROM message_events WHERE message_id = ?
+    ├── 5. DELETE FROM attachments WHERE message_id = ? AND source = 'sandbox'
+    ├── 6. 重置 messages.content / status / current_step_index / total_steps / error_summary / started_at / finished_at
+    ├── 7. 重置 workflow_jobs.status=queued，并清空 started_at / finished_at / error，必要时 attempt += 1
+    ├── 8. 如上轮失败执行暴露过临时 preview，清理对应 session 预览注册状态
+    └── 9. 重新写入 queued 事件，按第一次发送这条消息重新执行
 
   retry_message() 额外约束
     ├── 1. 不创建新的 assistant message，继续复用原 message_id
     ├── 2. 重试后 message_events.sequence 从 1 重新开始
-    ├── 3. 只保留当前这一次执行轨迹，旧失败事件与旧步骤全部丢弃
-    └── 4. 沙箱恢复基线取当前 session 最近一次成功保存的 snapshot，而不是失败执行留下的临时状态
+    ├── 3. 只保留当前这一次执行轨迹，旧失败事件、旧步骤、旧沙箱产物全部丢弃
+    ├── 4. 沙箱恢复基线取当前 session 最近一次成功保存的 snapshot，而不是失败执行留下的临时状态
+    └── 5. 前端在 retry 接口返回 202 后，应清空本地旧事件缓存，并从 after_sequence=0 重新订阅
   ```
 
   依赖注入：`get_chat_service(db, sandbox_manager, upload_service, ...)`
+
+**注意事项**：
+
+- ChatService 不负责执行 LangGraph，只负责 session/message/job/event 的事务边界
+- `publish_event()` 是唯一事件写入口，禁止节点或工具绕过它直接写 `message_events`
+- `retry_message()` 是“逻辑重置”，不是“断点恢复”；因此不会保留上轮失败过程的任何 message 级残留
 
 #### 5.2 Workflow Worker
 
 - [ ] `app/worker/workflow_worker.py`
 
   ```
-  poll_and_run(worker_id)
+  poll_and_run()
     ├── 1. SELECT ... FOR UPDATE SKIP LOCKED 抢占 queued/retrying 任务
     ├── 2. 更新 workflow_jobs.status=running, started_at
     ├── 3. 加载附件、历史消息、沙箱状态
     │   └── 若为 retry，则仍按“新的一次执行”加载 session 历史，但不加载该 message 被清空前的旧步骤与旧事件
     ├── 4. 判断当前 LLM 是否多模态；若不是，则先执行附件解析链路
-    ├── 5. 构建 AgentState（含 job_id / worker_id / event_publisher），调用 workflow.ainvoke()
+    ├── 5. 构建 AgentState（含 job_id / event_publisher），调用 workflow.ainvoke()
     ├── 6. 执行过程中持续刷新 updated_at
     ├── 7. 工作流结束后：
     │   ├── 保存沙箱快照（save_snapshot）
     │   ├── 将沙箱产物文件记录到 attachments 表
     │   ├── 推送 attachments_uploaded 事件
     │   ├── 更新 message 记录（content=final_answer, status=completed）
+    │   ├── 若生成了网站或网页应用，确保 preview_url 已写入事件并可访问
     │   └── 更新 workflow_jobs.status = completed
-    └── 8. 异常处理：推送 error 事件，更新任务状态为 failed 或 retrying
+    └── 8. 异常处理：区分可自动重试的基础设施错误与普通执行失败，推送 error 事件，更新任务状态为 failed 或 retrying
   ```
+
+**注意事项**：
+
+- Worker 内部只负责当前一次执行；若是手动 retry，进入 worker 前旧残留已被 ChatService 清掉
+- `retrying` 只用于基础设施层面的自动再试，例如短暂网络失败、对象存储临时异常、沙箱连接抖动；不用于用户主动重试
+- 网站任务成功标准不只是“代码写完”，还包括依赖安装、服务启动和预览可访问
 
 #### 5.3 Chat 路由（SSE 订阅）
 
@@ -481,6 +553,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   ```
   POST /api/sessions/new/messages                         # 自动创建会话 + 入队
   POST /api/sessions/{id}/messages                        # 向已有会话发消息并入队
+  POST /api/sessions/{id}/messages/{msg_id}/cancel        # 终止 queued/planning/running 的 assistant message
   POST /api/sessions/{id}/messages/{msg_id}/retry         # 重试失败/取消的 assistant message
   GET  /api/sessions/{id}/messages/{msg_id}/events        # 历史事件回放接口
   GET  /api/sessions/{id}/messages/{msg_id}/events/stream # SSE 增量订阅
@@ -506,21 +579,34 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   **防重复请求**：发消息前查询当前会话是否存在 `queued/running/retrying` 的 `workflow_jobs`，存在则返回 HTTP 409。
 - [ ] 在 `app/router/router.py` 中注册 `chat_router`
 
+**补充要求**：
+
+- cancel 接口成功后，前端应立即将该 message 标记为 `cancelled`，并等待终态事件自然收尾
+- retry 接口返回 202 后，前端必须丢弃该 message 的本地步骤栏和事件区缓存，重新走历史拉取 + SSE 订阅
+- SSE 订阅端只感知最新一轮执行；因为 retry 会清理旧事件，所以前端不需要实现多轮 attempt 切换
+
 #### 5.4 新增 Schema
 
 - [ ] `app/schema/chat_schema.py` 扩展：
   - `SendMessageSchema`（请求体：message, attachment_ids）
-  - `SendMessageAcceptedSchema`（响应体：session_id, user_message_id, assistant_message_id, job_id）
-  - `RetryMessageAcceptedSchema`（响应体：session_id, assistant_message_id, job_id）
+  - `SendMessageAcceptedSchema`（响应体：session_id, user_message_id, assistant_message_id, job_id, status, events_url, stream_url）
+  - `CancelMessageResponseSchema`（响应体：session_id, assistant_message_id, status）
+  - `RetryMessageAcceptedSchema`（响应体：session_id, assistant_message_id, job_id, status, events_url, stream_url）
   - `SessionSchema`（会话列表响应）
   - `MessageDetailSchema`（消息详情，含 plan_steps, attachments）
   - `MessageEventsResponseSchema`（消息区域事件时间线响应）
+
+**补充要求**：
+
+- `MessageDetailSchema.plan_steps` 必须由 `message_steps` 聚合生成，不从 `message_events` 回放重建
+- `MessageDetailSchema.attachments` 仅返回当前这条 message 最新一轮执行留下的附件；retry 清理掉的旧沙箱产物不应再暴露
+- 网站任务的 `MessageDetailSchema` 应能带出可用的 preview 信息（来自本轮事件或聚合字段）
 
 ---
 
 ## Phase 6：会话 & 消息 REST 接口
 
-**目标**：实现会话管理和消息历史查询接口。
+**目标**：实现 session 列表、消息历史、消息详情的稳定读取接口，并保证读取到的都是“当前有效执行视图”。
 
 **参考**：[api-design.md §3](./api-design.md)
 
@@ -534,10 +620,23 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   - `create_session(user_id, title)` → 创建空会话
   - `delete_session(session_id, user_id)` → 级联删除消息、附件
 
+**补充要求**：
+
+- `list_sessions()` 需要优先按 `last_message_at` / `updated_at` 排序
+- session 列表是否展示“进行中”标记，应来自是否存在活动 `workflow_jobs`，而不是 session 表额外状态字段
+
 #### 6.2 MessageService
 
 - [ ] `app/service/message_service.py`
   - `list_messages(session_id, user_id)` → 含附件、预览URL等完整信息
+  - `get_message_detail(session_id, message_id, user_id)` → 返回当前 message 的 plan_steps / attachments / 可用预览信息
+  - `list_message_events(session_id, message_id, user_id)` → 返回当前 message 最新一轮执行的完整事件流
+
+**补充要求**：
+
+- 对于发生过 retry 的 message，MessageService 不需要返回历史 attempt；因为旧事件和旧步骤已经被删除
+- `list_messages()` 必须聚合 `message_steps` 作为顶部步骤栏数据来源，而不是从 `message_events` 反推
+- 如果 message 是网站任务，服务层应把本轮最新可访问预览信息一起带出，供前端直接展示“打开预览”入口
 
 #### 6.3 路由整合
 
@@ -548,13 +647,20 @@ GET    /api/sessions              # 会话列表
 POST   /api/sessions              # 创建空会话
 DELETE /api/sessions/{id}         # 删除会话（需确认）
 GET    /api/sessions/{id}/messages # 消息历史
+GET    /api/sessions/{id}/messages/{message_id} # 单条消息详情（可选，但推荐）
 ```
+
+**验收点**：
+
+- [ ] session 列表能正确展示最近会话、进行中状态和标题
+- [ ] message 历史接口能稳定返回 plan_steps、附件、预览信息
+- [ ] retry 后同一条 message 在历史接口中只呈现最新一次执行视图，不再出现旧失败残留
 
 ---
 
 ## Phase 7：集成测试 & 调优
 
-**目标**：验证完整链路，优化 Prompt 和性能。
+**目标**：验证“发消息 → 执行 → 预览 → 终止/重试 → 历史恢复”的完整闭环，并收敛前端网站生成场景的性能与稳定性。
 
 ### 任务清单
 
@@ -606,19 +712,23 @@ COS_BUCKET=chat-bot-files-xxxx
 | ReAct Agent 调用 search_web     | tool_called / tool_result 事件 |
 | 沙箱写文件 + 读文件             | file_created 事件，内容一致    |
 | Python HTTP Server 预览         | preview_url 事件，URL 可访问   |
+| React/Vite 项目创建 + 预览      | npm/pnpm install → dev → 预览 URL |
 | Next.js 项目创建 + 预览         | npm install → dev → 预览 URL |
 | 用户发第二条消息（继续修改）    | 沙箱快照恢复，文件仍存在       |
 | 上传 CSV → Agent 分析并绘图    | 附件读取 + Python 执行         |
 | 用户关闭页面后重新登录          | 历史消息可见，events 可按 sequence 回放 |
 | LLM 未配置时发消息              | HTTP 400 错误响应              |
 | 工作流执行中重复发消息          | HTTP 409 冲突响应              |
+| 失败消息点击重试                | 旧 steps/events/沙箱产物被清理，同一 message_id 从 sequence=1 重跑 |
+| 网站任务重试                    | 旧 preview 不再显示，新一轮执行重新返回 preview_url |
 
 #### 7.4 Prompt 调优重点
 
 - [ ] Plan Node：补充 GUI 类任务强制 Web 化规则（贪吃蛇 / 计算器等）
-- [ ] Plan Node：Next.js 等重型框架任务步骤中明确标注"安装依赖（耗时约30秒）"
+- [ ] Plan Node：React / Next.js / Vite 等重型框架任务步骤中明确标注“安装依赖（耗时约30秒）”
 - [ ] Execute Node：步骤失败时的错误摘要格式，使 replan_node 能精准定位问题
 - [ ] Summarize Node：有预览 URL 时，在最终答案中明确告知用户如何查看
+- [ ] Re-Plan Node：针对构建失败、端口未监听、依赖缺失、运行时版本错误给出可操作的修正步骤
 
 #### 7.5 性能优化
 
@@ -630,6 +740,14 @@ COS_BUCKET=chat-bot-files-xxxx
       --exclude='*.pyc' -czf /tmp/snapshot.tar.gz -C /home/user .
   ```
 - [ ] SSE 订阅断开只结束当前连接，不取消后台 job；客户端重连时通过 `after_sequence` 续读事件
+- [ ] 网站任务可考虑对常见脚手架启用模板缓存，减少 `npm install` / `pnpm install` 冷启动时间
+
+#### 7.6 Phase 7 验收点
+
+- [ ] 普通问答、附件分析、网站任务三类主路径都能完整跑通
+- [ ] 用户终止后，同一条 message 可以重试，并看到全新的步骤栏和事件区
+- [ ] Next.js 或 React/Vite 网站任务可以稳定返回可访问预览地址
+- [ ] 用户重新登录后，session 历史、最新消息视图和事件时间线都能恢复
 
 ---
 
@@ -654,8 +772,9 @@ Phase 2 和 Phase 3 可**并行开发**（相互独立，在 Phase 4 前完成�
 | 风险                        | 概率 | 应对                                                      |
 | --------------------------- | ---- | --------------------------------------------------------- |
 | E2B 沙箱启动慢（10~30s）    | 高   | 自定义模板预装依赖；在 SSE 推送 `thinking` 事件告知用户 |
-| Next.js npm install 超时    | 中   | 自定义模板预缓存 node_modules；设置 E2B timeout ≥ 3600s  |
+| React / Next.js 安装依赖超时 | 中   | 自定义模板预缓存依赖；设置 E2B timeout ≥ 3600s；必要时优先 Vite |
 | LLM 输出 Plan JSON 格式错误 | 中   | 使用 `with_structured_output` 或重试解析；最多重试3次   |
 | SSE 连接中途断开            | 中   | 不取消后台任务；前端重连后按 `after_sequence` 补齐事件 |
 | COS/OSS 上传失败            | 低   | 重试3次；失败不影响消息完成，仅记录错误日志               |
 | 沙箱快照 tar.gz 过大        | 低   | 排除 node_modules；限制最大 500MB                         |
+| 失败消息重试后仍残留旧产物  | 中   | retry_message 中强制清理旧 steps/events/沙箱附件，并重置预览状态 |

@@ -23,6 +23,8 @@ logger = logging.getLogger()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """创建FastAPI应用生命周期上下文管理器"""
+    workflow_worker_task: asyncio.Task[None] | None = None
+
     # 重新初始化日志系统(uvicorn启动时dictConfig会影响根日志处理器，需要在此重新配置)
     setup_logger()
 
@@ -32,6 +34,15 @@ async def lifespan(app: FastAPI):
     await get_postgres().init()
     await get_redis().init()
 
+    if settings.workflow_worker_enabled:
+        from app.worker.workflow_worker import workflow_worker_loop
+
+        workflow_worker_task = asyncio.create_task(
+            workflow_worker_loop(),
+            name="workflow-worker",
+        )
+        logger.info("Workflow Worker 已启动")
+
     try:
         # lifespan分界点
         yield
@@ -39,6 +50,12 @@ async def lifespan(app: FastAPI):
         try:
             # 5.等待agent服务关闭
             logger.info("项目服务正在关闭")
+            if workflow_worker_task is not None:
+                workflow_worker_task.cancel()
+                try:
+                    await workflow_worker_task
+                except asyncio.CancelledError:
+                    logger.info("Workflow Worker 已停止")
             logger.info("项目服务成功关闭")
         except asyncio.TimeoutError:
             logger.warning("Agent服务关闭超时, 强制关闭, 部分任务将被释放")

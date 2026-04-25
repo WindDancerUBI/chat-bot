@@ -50,6 +50,12 @@ class Settings(BaseSettings):
     e2b_sandbox_timeout: int = 3600
     e2b_preview_max_keepalive: int = 7200
 
+    # Workflow Worker
+    workflow_worker_enabled: bool = True
+    workflow_worker_recovery_scan_on_start: bool = True
+    # 0 表示空闲时不做兜底扫描，适合 Neon 这类按资源计费/可休眠的数据库。
+    workflow_worker_idle_scan_interval: float = 0.0
+
     model_config = SettingsConfigDict(
         env_file=os.getenv("ENV_FILE", ".env"),
         env_file_encoding="utf-8",

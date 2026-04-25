@@ -522,26 +522,29 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 - [ ] `app/worker/workflow_worker.py`
 
   ```
-  poll_and_run()
-    ├── 1. SELECT ... FOR UPDATE SKIP LOCKED 抢占 queued/retrying 任务
-    ├── 2. 更新 workflow_jobs.status=running, started_at
-    ├── 3. 加载附件、历史消息、沙箱状态
+  run_forever()
+    ├── 1. 启动时执行一次恢复扫描，抢占已落库但未执行的 queued/retrying 任务
+    ├── 2. 空闲时等待 ChatService 的入队唤醒信号，不按秒轮询数据库
+    ├── 3. 被唤醒后 SELECT ... FOR UPDATE SKIP LOCKED 抢占 queued/retrying 任务
+    ├── 4. 更新 workflow_jobs.status=running, started_at
+    ├── 5. 加载附件、历史消息、沙箱状态
     │   └── 若为 retry，则仍按“新的一次执行”加载 session 历史，但不加载该 message 被清空前的旧步骤与旧事件
-    ├── 4. 判断当前 LLM 是否多模态；若不是，则先执行附件解析链路
-    ├── 5. 构建 AgentState（含 job_id / event_publisher），调用 workflow.ainvoke()
-    ├── 6. 执行过程中持续刷新 updated_at
-    ├── 7. 工作流结束后：
+    ├── 6. 判断当前 LLM 是否多模态；若不是，则先执行附件解析链路
+    ├── 7. 构建 AgentState（含 job_id / event_publisher），调用 workflow.ainvoke()
+    ├── 8. 执行过程中持续刷新 updated_at
+    ├── 9. 工作流结束后：
     │   ├── 保存沙箱快照（save_snapshot）
     │   ├── 将沙箱产物文件记录到 attachments 表
     │   ├── 推送 attachments_uploaded 事件
     │   ├── 更新 message 记录（content=final_answer, status=completed）
     │   ├── 若生成了网站或网页应用，确保 preview_url 已写入事件并可访问
     │   └── 更新 workflow_jobs.status = completed
-    └── 8. 异常处理：区分可自动重试的基础设施错误与普通执行失败，推送 error 事件，更新任务状态为 failed 或 retrying
+    └── 10. 异常处理：区分可自动重试的基础设施错误与普通执行失败，推送 error 事件，更新任务状态为 failed 或 retrying
   ```
 
 **注意事项**：
 
+- Neon / Serverless PostgreSQL 环境禁止使用高频空闲轮询；默认使用“入队信号唤醒 + 启动恢复扫描”，`workflow_worker_idle_scan_interval=0` 表示空闲不扫描
 - Worker 内部只负责当前一次执行；若是手动 retry，进入 worker 前旧残留已被 ChatService 清掉
 - `retrying` 只用于基础设施层面的自动再试，例如短暂网络失败、对象存储临时异常、沙箱连接抖动；不用于用户主动重试
 - 网站任务成功标准不只是“代码写完”，还包括依赖安装、服务启动和预览可访问

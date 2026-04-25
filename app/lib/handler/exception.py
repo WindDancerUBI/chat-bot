@@ -25,6 +25,20 @@ class BadRequestError(AppException):
         super().__init__(code=400, msg=msg)
 
 
+class ForbiddenError(AppException):
+    """资源访问被拒绝"""
+
+    def __init__(self, msg: str = "无权访问该资源"):
+        super().__init__(code=403, msg=msg)
+
+
+class ConflictError(AppException):
+    """资源状态冲突"""
+
+    def __init__(self, msg: str = "当前资源状态冲突，请稍后重试"):
+        super().__init__(code=409, msg=msg)
+
+
 class NotFoundError(AppException):
     """资源未找到错误"""
 
@@ -51,4 +65,3 @@ class ServerRequestsError(AppException):
 
     def __init__(self, msg: str = "服务器出现异常请稍后重试"):
         super().__init__(code=500, msg=msg)
-    

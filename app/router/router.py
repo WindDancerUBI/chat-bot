@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 from typing import List, Dict, Any
-from app.router import user_router, config_router, upload_router
+from app.router import session_router, user_router, config_router, upload_router
 
 openapi_tags: List[Dict[str, Any]] = [
     {"name": "用户模块", "description": "用户登录与注册"},
@@ -15,3 +15,4 @@ api_router = APIRouter()
 api_router.include_router(user_router.router, prefix="/api")
 api_router.include_router(config_router.router, prefix="/api")
 api_router.include_router(upload_router.router, prefix="/api")
+api_router.include_router(session_router.router, prefix="/api")

@@ -7,7 +7,7 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 在新的执行模型下，**发消息、后台执行、实时订阅彻底解耦**：
 
 - 发消息接口只负责创建消息和入队任务
-- 独立 worker 从 PostgreSQL `workflow_jobs` 中抢占任务并持续执行
+- worker 被入队信号唤醒后从 PostgreSQL `workflow_jobs` 中抢占任务并持续执行
 - 所有事件统一写入 PostgreSQL `message_events`
 - 前端通过 SSE 订阅增量事件，或在重新登录后回放历史事件
 
@@ -45,7 +45,7 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
          │                                      │
       ┌────────▼────────┐                    ┌────────▼────────┐
       │   PostgreSQL    │                    │ Workflow Worker │
-      │ sessions   │                    │ 轮询 workflow_  │
+      │ sessions   │                    │ 信号唤醒后抢占  │
       │ messages        │◄───────────────────┤ jobs 并执行     │
       │ message_events  │   事件 / 状态 /    │ LangGraph       │
       │ workflow_jobs   │   心跳 / 历史      └────────┬────────┘
@@ -69,7 +69,7 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 | Agent 编排 | LangGraph | 状态机 + 工作流管理 |
 | LLM 集成 | LangChain | 统一 LLM 接口 |
 | 数据库 | PostgreSQL + SQLAlchemy | 持久化存储 + 任务队列 + 事件日志 |
-| 后台执行 | 独立 Worker 进程 | 从 `workflow_jobs` 抢占任务，保证离线继续执行 |
+| 后台执行 | Worker | 入队信号唤醒后从 `workflow_jobs` 抢占任务，保证离线继续执行 |
 | 沙箱 | E2B (e2b.dev) | 代码执行、文件操作、浏览器预览 |
 | 文件存储 | 腾讯 COS / 阿里 OSS | 附件 + 沙箱产物 |
 | 实时推送 | SSE (Server-Sent Events) + PostgreSQL 增量查询 | 事件订阅、历史回放、断线重连 |
@@ -109,6 +109,7 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 ### 4.6 后台任务与并发控制
 - 发消息接口只负责在一个事务里创建 `messages` + `workflow_jobs` 记录，不直接绑定工作流执行生命周期
 - `messages` 是执行聚合根：一条 assistant message 拥有自己的 step 集合和事件时间线
+- 发消息 / 重试成功入队后通过进程内信号唤醒 Worker，避免空闲时持续查询 Neon 等 Serverless PostgreSQL
 - Worker 通过 `FOR UPDATE SKIP LOCKED` 抢占 `workflow_jobs`，确保同一条消息同一时刻只有一个执行者
 - 通过 `workflow_jobs(session_id)` 的部分唯一索引，保证同一会话同一时刻最多只有一条正在排队/执行的消息
 - 任务执行期间持续更新 `status` / `started_at` / `finished_at` / `updated_at`；若任务异常中断，可在服务启动或巡检任务中将长时间未完成的任务重置为 `retrying`
@@ -304,7 +305,7 @@ app/
 │       └── attachment_tools.py     # COS/OSS 附件工具
 ├── worker/                         # 新增：后台任务 worker
 │   ├── __init__.py
-│   └── workflow_worker.py          # 轮询 workflow_jobs 并执行 LangGraph
+│   └── workflow_worker.py          # 入队信号唤醒后抢占 workflow_jobs 并执行 LangGraph
 ├── sandbox/                        # 新增：沙箱管理模块
 │   ├── __init__.py
 │   ├── e2b_client.py              # E2B 客户端封装

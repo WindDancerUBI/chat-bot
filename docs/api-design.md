@@ -112,7 +112,7 @@
 
 说明：
 
-- assistant 消息中的 `plan_steps` 只用于聊天框上方的步骤列表；该字段由后端从 `message_steps` 聚合生成
+- assistant 消息中的 `plan_steps` 只用于会话消息上方的步骤列表；该字段由后端从 `message_steps` 聚合生成
 - 工具调用、思考过程、执行事件不放在 message 对象里，统一通过 `/events` 或 `/events/stream` 获取并展示在消息区域
 
 ```json
@@ -414,19 +414,19 @@ Form fields:
 from fastapi import APIRouter
 from app.router.user_router import router as user_router
 from app.router.config_router import router as config_router
-from app.router.chat_router import router as chat_router
+from app.router.session_router import router as session_router
 from app.router.upload_router import router as upload_router
 
 api_router = APIRouter(prefix="/api")
 api_router.include_router(user_router)
 api_router.include_router(config_router)
-api_router.include_router(chat_router)
+api_router.include_router(session_router)
 api_router.include_router(upload_router)
 
 openapi_tags = [
     {"name": "auth", "description": "用户认证"},
     {"name": "config", "description": "LLM 与 Agent 配置"},
-    {"name": "chat", "description": "对话与 Agent 工作流"},
+    {"name": "session", "description": "会话消息与 Agent 工作流"},
     {"name": "upload", "description": "文件上传"},
 ]
 ```

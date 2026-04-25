@@ -494,7 +494,7 @@ class LLMBuilder:
 
 对 DeepSeek 这类非多模态模型，附件不能直接以二进制形式放入 Prompt，推荐采用“先解析、后注入”的链路：
 
-1. ChatService 在进入 Plan Node 前先检测模型能力（是否支持视觉输入）
+1. SessionService 在进入 Plan Node 前先检测模型能力（是否支持视觉输入）
 2. 文本类附件（txt / md / csv / json / html）直接解码并截断，生成 `content` 与 `summary`
 3. 文档类附件（pdf / docx / xlsx）在沙箱中调用 Python 解析库提取正文、表头和样例数据，再转成结构化摘要
 4. 图片类附件在非多模态模型下优先 OCR；没有 OCR 能力时，仅保留元数据并提示能力限制

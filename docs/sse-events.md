@@ -3,12 +3,12 @@
 ## 1. 概述
 
 后端通过 **Server-Sent Events（SSE）** 将 Agent 工作流的每个阶段实时推送给前端。
-前端使用 `EventSource` 或 `fetch` + `ReadableStream` 订阅事件流，渲染 Chat Running 页面。
+前端使用 `EventSource` 或 `fetch` + `ReadableStream` 订阅事件流，渲染 Session Running 页面。
 
 前端展示约定：
 
-- 聊天框上方的**步骤列表**只展示 assistant message 对应的 `message_steps`（接口层可聚合返回为 `plan_steps`）
-- 聊天消息区域展示该 assistant message 对应的全部 `message_events`
+- 会话消息上方的**步骤列表**只展示 assistant message 对应的 `message_steps`（接口层可聚合返回为 `plan_steps`）
+- 会话消息区域展示该 assistant message 对应的全部 `message_events`
 - 因此，`message_steps` 是步骤栏状态表，`message_events` 是消息区域时间线；不要靠回放全量事件来重建步骤栏
 
 ---
@@ -66,7 +66,7 @@ data: {JSON 对象}\n\n
 
 其中：
 
-- `sequence`：消息内单调递增序号，由 ChatService 维护
+- `sequence`：消息内单调递增序号，由 SessionService 维护
 - `status`：当前消息状态快照，建议值为 `queued` / `running` / `waiting_tool` / `completed` / `error` / `cancelled`
 - `timestamp`：事件产生时间
 
@@ -456,7 +456,7 @@ SSE 事件流本身是一次性的，但消息执行必须是**可持续、可�
 用户 POST 发消息
          │
          ▼
-ChatService.create_message_job()
+SessionService.create_message_job()
   ├── INSERT user message
   ├── INSERT assistant message(status=queued)
   ├── INSERT workflow_jobs(status=queued)
@@ -469,7 +469,7 @@ Workflow Worker 抢占任务（FOR UPDATE SKIP LOCKED）
 LangGraph 工作流执行
          │
          ▼
-ChatService.publish_event()
+SessionService.publish_event()
   ├── INSERT INTO message_events
   ├── UPDATE messages.status
   └── UPDATE workflow_jobs.status / updated_at
@@ -516,7 +516,7 @@ Authorization: Bearer <jwt_token>
 
 ```typescript
 // 1) 发送消息：只负责创建消息和后台任务
-async function startChat(sessionId: string, message: string) {
+async function startSessionMessage(sessionId: string, message: string) {
   const response = await fetch(`/api/sessions/${sessionId}/messages`, {
     method: 'POST',
     headers: {
@@ -615,24 +615,24 @@ function handleEvent(event: SSEEvent) {
 ## 7. FastAPI SSE 实现骨架
 
 ```python
-# app/router/chat_router.py
+# app/router/session_router.py
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
-from app.service.chat_service import ChatService
+from app.service.session_service import SessionService
 import asyncio
 import json
 
-router = APIRouter(prefix="/api/sessions", tags=["chat"])
+router = APIRouter(prefix="/api/sessions", tags=["session"])
 
 @router.post("/{session_id}/messages", status_code=202)
 async def send_message(
     session_id: uuid.UUID,
-    payload: ChatRequestSchema,
+    payload: SendMessageSchema,
     current_user: UserModel = Depends(get_current_user),
-    chat_service: ChatService = Depends(get_chat_service),
+    session_service: SessionService = Depends(get_session_service),
 ):
-  return await chat_service.create_message_job(
+  return await session_service.create_message_job(
     session_id=session_id,
     user_id=current_user.id,
     user_input=payload.message,
@@ -645,13 +645,13 @@ async def stream_message_events(
   message_id: uuid.UUID,
   after_sequence: int = 0,
   current_user: UserModel = Depends(get_current_user),
-  chat_service: ChatService = Depends(get_chat_service),
+  session_service: SessionService = Depends(get_session_service),
 ):
   async def event_generator():
     last_sequence = after_sequence
 
     while True:
-      events = await chat_service.list_events_since(
+      events = await session_service.list_events_since(
         session_id=session_id,
         message_id=message_id,
         user_id=current_user.id,
@@ -662,7 +662,7 @@ async def stream_message_events(
         last_sequence = event["sequence"]
         yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
-      if await chat_service.is_message_terminal(
+      if await session_service.is_message_terminal(
         session_id=session_id,
         message_id=message_id,
         user_id=current_user.id,

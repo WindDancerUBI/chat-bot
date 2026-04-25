@@ -25,7 +25,7 @@ from app.model import (
     WorkflowJobModel,
 )
 from app.sandbox.snapshot import SandboxSessionManager
-from app.schema.chat_schema import (
+from app.schema.session_schema import (
     CancelMessageResponseSchema,
     MessageEventSchema,
     MessageEventsResponseSchema,
@@ -544,7 +544,7 @@ class SessionService:
         return f"{cls._events_url(session_id, message_id)}/stream?after_sequence=0"
 
 
-def get_chat_service(
+def get_session_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> SessionService:
     storage = get_storage_client()

@@ -4,9 +4,8 @@ from app.router import session_router, user_router, config_router, upload_router
 
 openapi_tags: List[Dict[str, Any]] = [
     {"name": "用户模块", "description": "用户登录与注册"},
-    {"name": "会话模块", "description": "会话创建、列表与更新"},
+    {"name": "会话模块", "description": "会话创建、消息任务、事件订阅与历史读取"},
     {"name": "配置模块", "description": "LLM 与 Agent 配置的增删改查"},
-    {"name": "聊天模块", "description": "读取用户 LLM 配置调用大模型聊天"},
     {"name": "文件上传模块", "description": "用户附件上传与附件详情查询"},
 ]
 

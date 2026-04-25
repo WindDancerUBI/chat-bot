@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
 
 from app.lib.handler.response import Response
-from app.schema.chat_schema import (
+from app.schema.session_schema import (
     CancelMessageResponseSchema,
     MessageEventsResponseSchema,
     RetryMessageAcceptedSchema,
@@ -17,10 +17,10 @@ from app.schema.chat_schema import (
     SendMessageSchema,
 )
 from app.schema.user_schema import UserProfileSchema
-from app.service.session_service import SessionService, get_chat_service
+from app.service.session_service import SessionService, get_session_service
 from app.service.jwt_auth_service import get_auth_user
 
-router = APIRouter(tags=["聊天模块"], prefix="/sessions")
+router = APIRouter(tags=["会话模块"], prefix="/sessions")
 
 
 @router.post(
@@ -33,9 +33,9 @@ async def send_message(
     session_id: str,
     body: SendMessageSchema,
     current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
-    chat_service: Annotated[SessionService, Depends(get_chat_service)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
 ) -> Response[SendMessageAcceptedSchema]:
-    data = await chat_service.create_message_job(
+    data = await session_service.create_message_job(
         session_id=session_id,
         user_id=current_user.id,
         message=body.message,
@@ -53,9 +53,9 @@ async def cancel_message(
     session_id: uuid.UUID,
     message_id: uuid.UUID,
     current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
-    chat_service: Annotated[SessionService, Depends(get_chat_service)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
 ) -> Response[CancelMessageResponseSchema]:
-    data = await chat_service.cancel_message(
+    data = await session_service.cancel_message(
         session_id=session_id,
         message_id=message_id,
         user_id=current_user.id,
@@ -73,9 +73,9 @@ async def retry_message(
     session_id: uuid.UUID,
     message_id: uuid.UUID,
     current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
-    chat_service: Annotated[SessionService, Depends(get_chat_service)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
 ) -> Response[RetryMessageAcceptedSchema]:
-    data = await chat_service.retry_message(
+    data = await session_service.retry_message(
         session_id=session_id,
         message_id=message_id,
         user_id=current_user.id,
@@ -92,9 +92,9 @@ async def list_message_events(
     session_id: uuid.UUID,
     message_id: uuid.UUID,
     current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
-    chat_service: Annotated[SessionService, Depends(get_chat_service)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
 ) -> Response[MessageEventsResponseSchema]:
-    data = await chat_service.list_events(
+    data = await session_service.list_events(
         session_id=session_id,
         message_id=message_id,
         user_id=current_user.id,
@@ -110,13 +110,13 @@ async def stream_message_events(
     session_id: uuid.UUID,
     message_id: uuid.UUID,
     current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
-    chat_service: Annotated[SessionService, Depends(get_chat_service)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
     after_sequence: Annotated[int, Query(ge=0)] = 0,
 ) -> StreamingResponse:
     async def event_generator():
         last_sequence = after_sequence
         while True:
-            events = await chat_service.list_events_since(
+            events = await session_service.list_events_since(
                 session_id=session_id,
                 message_id=message_id,
                 user_id=current_user.id,
@@ -126,7 +126,7 @@ async def stream_message_events(
                 last_sequence = event["sequence"]
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
-            if not events and await chat_service.is_message_terminal(
+            if not events and await session_service.is_message_terminal(
                 session_id=session_id,
                 message_id=message_id,
                 user_id=current_user.id,

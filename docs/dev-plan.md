@@ -23,7 +23,7 @@ Phase 1 │ 数据层扩展          │ 1~2天   │ 新增7张表 + Alembic �
 Phase 2 │ 对象存储模块        │ 1天     │ COS/OSS 抽象 + 工厂 + 文件上传接口
 Phase 3 │ E2B 沙箱模块        │ 2天     │ 客户端封装 + 快照管理 + 自定义模板
 Phase 4 │ LangGraph Agent 工作流 │ 3~4天 │ 状态定义 + 4个节点 + 工具集
-Phase 5 │ ChatService + Worker │ 2天     │ 入队执行 + 后台 worker + SSE 订阅
+Phase 5 │ SessionService + Worker │ 2天  │ 入队执行 + 后台 worker + SSE 订阅
 Phase 6 │ 会话 & 消息接口     │ 1天     │ 会话列表/历史消息 REST 接口
 Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调优 + 性能
 ```
@@ -309,7 +309,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 **注意事项**：
 
 - `attachments` 必须是“解析后可直接给 LLM 使用”的上下文对象，而不是原始二进制
-- `messages` 进入工作流前由 ChatService 注入 session 历史消息，用于跨消息延续上下文
+- `messages` 进入工作流前由 SessionService 注入 session 历史消息，用于跨消息延续上下文
 - `preview_urls` 用于聚合本轮执行中产生的所有可访问预览地址，最终由总结节点和接口层返回
 
 #### 4.2 LLM 构建器
@@ -325,7 +325,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 - Plan/Re-Plan 节点优先使用结构化输出，避免手写 JSON 解析脆弱性
 - 非多模态模型进入工作流前必须先走附件解析，不直接吃原始图片/PDF/表格二进制
-- LLM 构建器不负责 session 历史加载；历史消息由 ChatService 注入 `AgentState.messages`
+- LLM 构建器不负责 session 历史加载；历史消息由 SessionService 注入 `AgentState.messages`
 
 #### 4.3 工具集
 
@@ -459,7 +459,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 ---
 
-## Phase 5：ChatService + Worker + SSE 订阅
+## Phase 5：SessionService + Worker + SSE 订阅
 
 **目标**：将“发消息”“后台执行”“重试清残留”“事件订阅”“网站预览回传”解耦，保证用户离开页面后工作流继续运行，同时让失败消息可以按同一条 message 从头重跑。
 
@@ -467,9 +467,9 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 ### 任务清单
 
-#### 5.1 ChatService
+#### 5.1 SessionService
 
-- [ ] `app/service/chat_service.py` — `ChatService` 类
+- [ ] `app/service/session_service.py` — `SessionService` 类
 
   ```
   create_message_job(session_id, user_id, message, attachment_ids)
@@ -509,11 +509,11 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
     └── 5. 前端在 retry 接口返回 202 后，应清空本地旧事件缓存，并从 after_sequence=0 重新订阅
   ```
 
-  依赖注入：`get_chat_service(db, sandbox_manager, upload_service, ...)`
+  依赖注入：`get_session_service(db, sandbox_manager, upload_service, ...)`
 
 **注意事项**：
 
-- ChatService 不负责执行 LangGraph，只负责 session/message/job/event 的事务边界
+- SessionService 不负责执行 LangGraph，只负责 session/message/job/event 的事务边界
 - `publish_event()` 是唯一事件写入口，禁止节点或工具绕过它直接写 `message_events`
 - `retry_message()` 是“逻辑重置”，不是“断点恢复”；因此不会保留上轮失败过程的任何 message 级残留
 
@@ -524,7 +524,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   ```
   run_forever()
     ├── 1. 启动时执行一次恢复扫描，抢占已落库但未执行的 queued/retrying 任务
-    ├── 2. 空闲时等待 ChatService 的入队唤醒信号，不按秒轮询数据库
+    ├── 2. 空闲时等待 SessionService 的入队唤醒信号，不按秒轮询数据库
     ├── 3. 被唤醒后 SELECT ... FOR UPDATE SKIP LOCKED 抢占 queued/retrying 任务
     ├── 4. 更新 workflow_jobs.status=running, started_at
     ├── 5. 加载附件、历史消息、沙箱状态
@@ -545,13 +545,13 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 **注意事项**：
 
 - Neon / Serverless PostgreSQL 环境禁止使用高频空闲轮询；默认使用“入队信号唤醒 + 启动恢复扫描”，`workflow_worker_idle_scan_interval=0` 表示空闲不扫描
-- Worker 内部只负责当前一次执行；若是手动 retry，进入 worker 前旧残留已被 ChatService 清掉
+- Worker 内部只负责当前一次执行；若是手动 retry，进入 worker 前旧残留已被 SessionService 清掉
 - `retrying` 只用于基础设施层面的自动再试，例如短暂网络失败、对象存储临时异常、沙箱连接抖动；不用于用户主动重试
 - 网站任务成功标准不只是“代码写完”，还包括依赖安装、服务启动和预览可访问
 
-#### 5.3 Chat 路由（SSE 订阅）
+#### 5.3 Session 路由（SSE 订阅）
 
-- [ ] `app/router/chat_router.py`
+- [ ] `app/router/session_router.py`
 
   ```
   POST /api/sessions/new/messages                         # 自动创建会话 + 入队
@@ -568,11 +568,11 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   async def event_generator(message_id, after_sequence):
       last_sequence = after_sequence
       while True:
-          events = await chat_service.list_events_since(message_id, last_sequence)
+          events = await session_service.list_events_since(message_id, last_sequence)
           for event in events:
               last_sequence = event["sequence"]
               yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-          if await chat_service.is_message_terminal(message_id) and not events:
+          if await session_service.is_message_terminal(message_id) and not events:
               break
           await asyncio.sleep(1)
 
@@ -580,7 +580,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   ```
 
   **防重复请求**：发消息前查询当前会话是否存在 `queued/running/retrying` 的 `workflow_jobs`，存在则返回 HTTP 409。
-- [ ] 在 `app/router/router.py` 中注册 `chat_router`
+- [ ] 在 `app/router/router.py` 中注册 `session_router`
 
 **补充要求**：
 
@@ -590,7 +590,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 #### 5.4 新增 Schema
 
-- [ ] `app/schema/chat_schema.py` 扩展：
+- [ ] `app/schema/session_schema.py` 扩展：
   - `SendMessageSchema`（请求体：message, attachment_ids）
   - `SendMessageAcceptedSchema`（响应体：session_id, user_message_id, assistant_message_id, job_id, status, events_url, stream_url）
   - `CancelMessageResponseSchema`（响应体：session_id, assistant_message_id, status）
@@ -643,7 +643,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 #### 6.3 路由整合
 
-在 `app/router/chat_router.py` 中补充：
+在 `app/router/session_router.py` 中补充：
 
 ```
 GET    /api/sessions              # 会话列表
@@ -761,7 +761,7 @@ Phase 1 (数据层)
     └─► Phase 2 (存储模块)
             └─► Phase 3 (沙箱模块，依赖存储做快照上传)
                     └─► Phase 4 (Agent 工作流，依赖沙箱工具)
-                            └─► Phase 5 (ChatService + SSE，依赖工作流)
+                            └─► Phase 5 (SessionService + SSE，依赖工作流)
                                     └─► Phase 6 (会话接口，依赖 Phase 1 模型)
                                             └─► Phase 7 (测试调优)
 ```

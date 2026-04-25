@@ -37,12 +37,12 @@ class AgentConfigSchema(BaseModel):
     max_search_results: int
 
 
-# ── 聊天 ───────────────────────────────────────────────────────────────────────
+# ── 会话消息 ───────────────────────────────────────────────────────────────────
 
 
-class ChatRequestSchema(BaseModel):
+class SessionRequestSchema(BaseModel):
     message: str = Field(..., min_length=1, max_length=4096, description="用户输入消息")
 
 
-class ChatResponseSchema(BaseModel):
+class SessionResponseSchema(BaseModel):
     reply: str = Field(..., description="大模型回复内容")

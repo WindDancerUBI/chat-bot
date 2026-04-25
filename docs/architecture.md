@@ -21,7 +21,7 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 ┌──────────────────────────────────────────────────────────────┐
 │                        前端 (Next.js)                        │
 │  ┌─────────────┐   ┌──────────────────────────────────────┐  │
-│  │  侧边栏会话  │   │       Chat Running 主界面              │  │
+│  │  侧边栏会话  │   │      Session Running 主界面            │  │
 │  │  历史列表    │   │  顶部步骤栏 / 下方消息事件区            │  │
 │  └─────────────┘   └──────────────────────────────────────┘  │
 └──────────────┬───────────────────────────────┬───────────────┘
@@ -37,7 +37,7 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 │                     │                                         │
 │  ┌──────────────────▼──────────────────────────────────────┐  │
 │  │ Service 层                                              │  │
-│  │ ChatService / WorkflowJobService / UploadService        │  │
+│  │ SessionService / WorkflowJobService / UploadService     │  │
 │  └──────────────────┬──────────────────────────────────────┘  │
 └──────────────┬──────┴───────────────────────────────┬─────────┘
          │                                      │
@@ -272,18 +272,18 @@ app/
 ├── schema/
 │   ├── config_schema.py
 │   ├── user_schema.py
-│   ├── chat_schema.py              # 新增：聊天相关 Schema
+│   ├── session_schema.py           # 新增：会话消息相关 Schema
 │   └── attachment_schema.py        # 新增：附件 Schema
 ├── router/
 │   ├── router.py
 │   ├── user_router.py
 │   ├── config_router.py
-│   ├── chat_router.py              # 新增：聊天路由（含 SSE）
+│   ├── session_router.py           # 新增：会话消息路由（含 SSE）
 │   └── upload_router.py            # 新增：文件上传路由
 ├── service/
 │   ├── user_service.py
 │   ├── config_service.py
-│   ├── chat_service.py             # 新增：聊天主服务（创建消息 / 入队 / 历史读取）
+│   ├── session_service.py          # 新增：会话主服务（创建消息 / 入队 / 历史读取）
 │   ├── workflow_job_service.py     # 新增：任务抢占 / 状态流转 / 重试
 │   └── upload_service.py           # 新增：文件上传服务
 ├── agent/                          # 新增：Agent 相关模块

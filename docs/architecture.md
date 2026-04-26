@@ -8,7 +8,7 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 
 - 发消息接口只负责创建消息和入队任务
 - worker 被入队信号唤醒后从 PostgreSQL `workflow_jobs` 中抢占任务并持续执行
-- 所有事件统一写入 PostgreSQL `message_events`
+- 关键状态事件统一写入 PostgreSQL `message_events`，高频文本增量不落库
 - 前端通过 SSE 订阅增量事件，或在重新登录后回放历史事件
 
 因此，用户离开页面、断开 SSE、重新登录，都不会中断后端工作流。
@@ -92,16 +92,17 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 
 ### 4.2.1 前端展示分层
 - **顶部步骤栏**：展示当前 assistant 消息的 `message_steps`（接口层可聚合返回为 `plan_steps`），用于稳定显示规划步骤及其当前状态
-- **消息事件区**：展示该 assistant 消息对应的 `message_events`，包含 `thinking`、`agent_note`、`tool_called`、`tool_result`、`step_*`、`answer_chunk`、`completed` 等事件
+- **消息事件区**：展示该 assistant 消息对应的持久化 `message_events`，包含 `thinking`、`agent_note`、`tool_called`、`tool_result`、`step_*`、`completed` 等事件；实时 `answer_chunk` 不进入历史事件表
 - 也就是说，步骤栏是“步骤状态表”，事件区是“执行时间线表”；两者都围绕同一条 assistant message 展开，但数据来源不同
 
 ### 4.3 SSE 事件流模块
 - 每个 Agent 节点、工具调用、步骤变化均生成标准化 SSE 事件
-- `message_events` 是唯一事件事实来源，所有事件先写入 PostgreSQL 再对外提供读取
+- `message_events` 是关键执行事件的持久化事实来源，最终回答以 `messages.content` 为准
 - `plan_created` / `plan_updated` 在写入事件的同时，要同步写入或覆盖 `message_steps`
 - `step_started` / `step_completed` / `step_failed` 在写入事件的同时，要同步更新对应 `message_steps.status`
-- `tool_called` / `tool_result` / `thinking` / `answer_chunk` 等事件只写入 `message_events`，由消息事件区渲染，不再冗余保存到 `messages` 表
-- 前端断线重连或查看历史时，通过 `GET /api/sessions/{session_id}/messages/{id}/events` 回放完整事件，通过 `GET /api/sessions/{session_id}/messages/{id}/events/stream` 订阅增量事件
+- `tool_called` / `tool_result` / `thinking` 等事件只写入 `message_events`，由消息事件区渲染，不再冗余保存到 `messages` 表
+- `answer_chunk` 如需逐字体验，只能作为实时 SSE 瞬态事件；断线重连或查看历史时不回放 chunk，直接读取 assistant message 的 `content`
+- 前端断线重连或查看历史时，通过 `GET /api/sessions/{session_id}/messages/{id}/events` 回放持久化事件，通过 `GET /api/sessions/{session_id}/messages/{id}/events/stream` 订阅增量事件
 - SSE 订阅端先补齐 `after_sequence` 之后的历史，再按 `sequence` 增量查询新事件
 - 用户离开页面不会取消后台工作流；重新登录后仍可读取完整消息和事件历史
 - 详见：[sse-events.md](./sse-events.md)
@@ -283,7 +284,8 @@ app/
 ├── service/
 │   ├── user_service.py
 │   ├── config_service.py
-│   ├── session_service.py          # 新增：会话主服务（创建消息 / 入队 / 历史读取）
+│   ├── session_service.py          # 新增：会话主服务（创建消息 / 入队 / 会话读取）
+│   ├── message_service.py          # 新增：消息历史 / 详情 / 事件读取
 │   ├── workflow_job_service.py     # 新增：任务抢占 / 状态流转 / 重试
 │   └── upload_service.py           # 新增：文件上传服务
 ├── agent/                          # 新增：Agent 相关模块

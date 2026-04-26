@@ -5,22 +5,110 @@ import json
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Body, Depends, Query, status
 from fastapi.responses import StreamingResponse
 
 from app.lib.handler.response import Response
 from app.schema.session_schema import (
     CancelMessageResponseSchema,
+    CreateSessionSchema,
+    MessageDetailSchema,
     MessageEventsResponseSchema,
+    MessageListResponseSchema,
     RetryMessageAcceptedSchema,
     SendMessageAcceptedSchema,
     SendMessageSchema,
+    SessionListResponseSchema,
+    SessionSchema,
 )
 from app.schema.user_schema import UserProfileSchema
+from app.service.message_service import MessageService, get_message_service
 from app.service.session_service import SessionService, get_session_service
 from app.service.jwt_auth_service import get_auth_user
 
 router = APIRouter(tags=["会话模块"], prefix="/sessions")
+
+
+@router.get(
+    "",
+    summary="获取会话列表",
+    response_model=Response[SessionListResponseSchema],
+)
+async def list_sessions(
+    current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+) -> Response[SessionListResponseSchema]:
+    data = await session_service.list_sessions(current_user.id)
+    return Response.ok(data=data, msg="获取会话列表成功")
+
+
+@router.post(
+    "",
+    status_code=status.HTTP_201_CREATED,
+    summary="创建空会话",
+    response_model=Response[SessionSchema],
+)
+async def create_session(
+    current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+    body: Annotated[CreateSessionSchema | None, Body()] = None,
+) -> Response[SessionSchema]:
+    data = await session_service.create_session(
+        user_id=current_user.id,
+        title=body.title if body is not None else None,
+    )
+    return Response.ok(data=data, msg="创建会话成功")
+
+
+@router.get(
+    "/{session_id}",
+    summary="获取会话详情",
+    response_model=Response[SessionSchema],
+)
+async def get_session(
+    session_id: uuid.UUID,
+    current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+) -> Response[SessionSchema]:
+    data = await session_service.get_session(
+        session_id=session_id,
+        user_id=current_user.id,
+    )
+    return Response.ok(data=data, msg="获取会话成功")
+
+
+@router.delete(
+    "/{session_id}",
+    summary="删除会话",
+    response_model=Response[None],
+)
+async def delete_session(
+    session_id: uuid.UUID,
+    current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
+    session_service: Annotated[SessionService, Depends(get_session_service)],
+) -> Response[None]:
+    await session_service.delete_session(
+        session_id=session_id,
+        user_id=current_user.id,
+    )
+    return Response.ok(msg="删除会话成功")
+
+
+@router.get(
+    "/{session_id}/messages",
+    summary="获取会话消息历史",
+    response_model=Response[MessageListResponseSchema],
+)
+async def list_messages(
+    session_id: uuid.UUID,
+    current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
+    message_service: Annotated[MessageService, Depends(get_message_service)],
+) -> Response[MessageListResponseSchema]:
+    data = await message_service.list_messages(
+        session_id=session_id,
+        user_id=current_user.id,
+    )
+    return Response.ok(data=data, msg="获取消息历史成功")
 
 
 @router.post(
@@ -42,6 +130,25 @@ async def send_message(
         attachment_ids=body.attachment_ids,
     )
     return Response.ok(data=data, msg="消息已入队")
+
+
+@router.get(
+    "/{session_id}/messages/{message_id}",
+    summary="获取单条消息详情",
+    response_model=Response[MessageDetailSchema],
+)
+async def get_message_detail(
+    session_id: uuid.UUID,
+    message_id: uuid.UUID,
+    current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
+    message_service: Annotated[MessageService, Depends(get_message_service)],
+) -> Response[MessageDetailSchema]:
+    data = await message_service.get_message_detail(
+        session_id=session_id,
+        message_id=message_id,
+        user_id=current_user.id,
+    )
+    return Response.ok(data=data, msg="获取消息详情成功")
 
 
 @router.post(
@@ -92,9 +199,9 @@ async def list_message_events(
     session_id: uuid.UUID,
     message_id: uuid.UUID,
     current_user: Annotated[UserProfileSchema, Depends(get_auth_user)],
-    session_service: Annotated[SessionService, Depends(get_session_service)],
+    message_service: Annotated[MessageService, Depends(get_message_service)],
 ) -> Response[MessageEventsResponseSchema]:
-    data = await session_service.list_events(
+    data = await message_service.list_message_events(
         session_id=session_id,
         message_id=message_id,
         user_id=current_user.id,

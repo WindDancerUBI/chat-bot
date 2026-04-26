@@ -18,23 +18,16 @@ SUMMARIZE_SYSTEM_PROMPT = """你是一个任务总结助手。
 
 
 async def summarize_node(state: AgentState) -> dict[str, Any]:
-    llm = LLMBuilder.build(state["llm_config"], streaming=True)
+    llm = LLMBuilder.build(state["llm_config"])
     prompt = _build_summary_prompt(state)
-    chunks: list[str] = []
-
-    async for chunk in llm.astream(
+    response = await llm.ainvoke(
         [
             SystemMessage(content=SUMMARIZE_SYSTEM_PROMPT),
             HumanMessage(content=prompt),
         ]
-    ):
-        text = _extract_chunk_text(chunk)
-        if not text:
-            continue
-        chunks.append(text)
-        await state["event_publisher"].emit_answer_chunk(text)
+    )
 
-    final_answer = "".join(chunks).strip()
+    final_answer = _extract_response_text(response).strip()
     final_status = _resolve_final_status(state)
     event_type = "completed" if final_status == "completed" else "failed"
     await state["event_publisher"].publish(
@@ -71,8 +64,8 @@ def _build_summary_prompt(state: AgentState) -> str:
     )
 
 
-def _extract_chunk_text(chunk: Any) -> str:
-    content = getattr(chunk, "content", "")
+def _extract_response_text(response: Any) -> str:
+    content = getattr(response, "content", "")
     if isinstance(content, str):
         return content
     if isinstance(content, list):

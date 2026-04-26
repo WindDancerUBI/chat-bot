@@ -91,7 +91,7 @@ Phase 7 │ 集成测试 & 调优     │ 2天     │ E2E 测试 + Prompt 调�
   # source(TEXT)      —— planner / executor / tool / assistant / system
   # message_status(TEXT) —— queued / planning / running / completed / failed / cancelled
   # display_text(TEXT) —— 中间区域可直接展示的摘要
-  # event_data(JSONB) —— 完整事件 JSON，供消息区域直接展示
+  # event_data(JSONB) —— 持久化事件 JSON，供消息区域历史展示（不存 answer_chunk）
   # sequence(BigInteger) —— 事件顺序，单调递增
   # created_at
   ```
@@ -129,7 +129,7 @@ uv run alembic upgrade head
 - `workflow_jobs(session_id)` 需要部分唯一索引，保证同一会话同一时刻最多只有一条活动任务
 - `workflow_jobs` 先只做后台任务状态表，不引入租约字段；异常中的任务可通过启动恢复或巡检任务重置为 `retrying`
 - 同一条 assistant message 的“重试”不保留旧执行残留：先删除该 message 旧的 `message_steps` / `message_events`，再重置 `messages` / `workflow_jobs` 后从 `queued` 重新开始
-- 工具调用不要再冗余保存到 `messages`；消息区统一从 `message_events` 渲染
+- 工具调用不要再冗余保存到 `messages`；消息区关键过程统一从 `message_events` 渲染，最终回答读取 `messages.content`
 
 ---
 
@@ -287,7 +287,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 - Phase 4 只负责“一次 message 执行”，不引入 LangGraph runtime checkpoint/resume
 - 重试不是 Phase 4 的职责；Phase 5 会先清空旧的 `message_steps` / `message_events`，再把同一条 message 当第一次执行重新进入 Phase 4
-- 所有节点和工具事件统一通过 `event_publisher` 写入 `message_events`，步骤栏状态统一同步到 `message_steps`
+- 所有关键节点和工具事件统一通过 `event_publisher` 写入 `message_events`，步骤栏状态统一同步到 `message_steps`；高频回答 chunk 不落库
 - GUI、网站、数据看板、小游戏、管理后台等前端任务默认按 Web 交付，优先产出可预览结果
 - 跨消息“记忆”来自 session 历史消息和沙箱快照恢复，而不是单独的 memory 模块
 
@@ -431,7 +431,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   - 针对网站任务，replan 要能聚焦依赖安装失败、构建错误、预览服务未启动等常见问题
 - [ ] `app/agent/nodes/summarize_node.py` — 总结节点
 
-  - 流式生成最终答案，逐 token 推送 `answer_chunk` 事件
+  - 生成最终答案，不逐 token 写入 `message_events`
   - 如果本轮存在 `preview_urls`，必须在答案中说明如何访问预览
   - 完成后推送 `completed` 事件，并返回 `final_answer`
 
@@ -514,7 +514,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 **注意事项**：
 
 - SessionService 不负责执行 LangGraph，只负责 session/message/job/event 的事务边界
-- `publish_event()` 是唯一事件写入口，禁止节点或工具绕过它直接写 `message_events`
+- `publish_event()` 是持久化事件的唯一写入口，禁止节点或工具绕过它直接写 `message_events`
 - `retry_message()` 是“逻辑重置”，不是“断点恢复”；因此不会保留上轮失败过程的任何 message 级残留
 
 #### 5.2 Workflow Worker
@@ -617,7 +617,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 #### 6.1 SessionService
 
-- [ ] `app/service/session_service.py`
+- [X] `app/service/session_service.py`
   - `list_sessions(user_id)` → 按 `updated_at` 降序
   - `get_session(session_id, user_id)` → 含鉴权（只能看自己的）
   - `create_session(user_id, title)` → 创建空会话
@@ -630,10 +630,10 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 
 #### 6.2 MessageService
 
-- [ ] `app/service/message_service.py`
+- [X] `app/service/message_service.py`
   - `list_messages(session_id, user_id)` → 含附件、预览URL等完整信息
   - `get_message_detail(session_id, message_id, user_id)` → 返回当前 message 的 plan_steps / attachments / 可用预览信息
-  - `list_message_events(session_id, message_id, user_id)` → 返回当前 message 最新一轮执行的完整事件流
+  - `list_message_events(session_id, message_id, user_id)` → 返回当前 message 最新一轮执行的持久化事件流
 
 **补充要求**：
 
@@ -655,9 +655,9 @@ GET    /api/sessions/{id}/messages/{message_id} # 单条消息详情（可选，
 
 **验收点**：
 
-- [ ] session 列表能正确展示最近会话、进行中状态和标题
-- [ ] message 历史接口能稳定返回 plan_steps、附件、预览信息
-- [ ] retry 后同一条 message 在历史接口中只呈现最新一次执行视图，不再出现旧失败残留
+- [X] session 列表能正确展示最近会话、进行中状态和标题
+- [X] message 历史接口能稳定返回 plan_steps、附件、预览信息
+- [X] retry 后同一条 message 在历史接口中只呈现最新一次执行视图，不再出现旧失败残留
 
 ---
 

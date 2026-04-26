@@ -78,6 +78,10 @@ class MessageEventsResponseSchema(BaseModel):
     events: list[MessageEventSchema]
 
 
+class CreateSessionSchema(BaseModel):
+    title: str | None = Field(default=None, max_length=100, description="会话标题")
+
+
 class SessionSchema(BaseModel):
     id: uuid.UUID
     title: str | None = None
@@ -85,6 +89,11 @@ class SessionSchema(BaseModel):
     last_message: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class SessionListResponseSchema(BaseModel):
+    items: list[SessionSchema]
+    total: int
 
 
 class MessageDetailSchema(BaseModel):
@@ -98,3 +107,8 @@ class MessageDetailSchema(BaseModel):
     preview_urls: list[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
+
+
+class MessageListResponseSchema(BaseModel):
+    items: list[MessageDetailSchema]
+    total: int

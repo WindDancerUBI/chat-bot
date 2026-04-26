@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from app.agent.attachment_parser import AttachmentParser
 from app.agent.builder import LLMBuilder
 from app.agent.state import AgentState, PlanStep
+from app.agent.structured_output import invoke_prompt_structured
 
 PLAN_SYSTEM_PROMPT = """你是一个任务规划专家。
 请把用户需求拆成 3 到 8 个可以独立执行的步骤。
@@ -17,7 +18,18 @@ PLAN_SYSTEM_PROMPT = """你是一个任务规划专家。
 2. 如果用户明确要求 React、Next.js、Vite、Python 等技术栈，要在步骤中体现运行时准备、依赖安装、预览或运行结果验证。
 3. 如果存在附件，要显式考虑如何利用附件。
 4. 如果任务需要可视化交付，规划里必须包含“生成可预览结果”相关步骤。
-5. 输出必须是结构化结果，不要输出额外解释。
+5. 只能输出 JSON 对象，不要 Markdown，不要额外解释。
+
+输出格式：
+{
+  "summary": "一句话概括规划思路",
+  "steps": [
+    {
+      "title": "步骤标题",
+      "description": "可执行的步骤说明"
+    }
+  ]
+}
 """
 
 
@@ -33,7 +45,6 @@ class PlanOutput(BaseModel):
 
 async def plan_node(state: AgentState) -> dict[str, Any]:
     attachments = await _prepare_attachments(state)
-    llm = LLMBuilder.build_structured(state["llm_config"], PlanOutput)
 
     await state["event_publisher"].publish(
         {"type": "thinking", "phase": "plan", "message": "开始规划任务步骤"},
@@ -43,11 +54,14 @@ async def plan_node(state: AgentState) -> dict[str, Any]:
     )
 
     prompt = _build_user_prompt(state["user_input"], attachments)
-    result = await llm.ainvoke(
+    result = await invoke_prompt_structured(
+        state["llm_config"],
+        PlanOutput,
         [
             SystemMessage(content=PLAN_SYSTEM_PROMPT),
             HumanMessage(content=prompt),
-        ]
+        ],
+        builder=LLMBuilder,
     )
 
     plan_steps = [

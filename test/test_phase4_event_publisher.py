@@ -4,7 +4,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -233,7 +233,7 @@ async def test_sync_step_updates_existing_step_and_message(publisher_bundle) -> 
 
 
 @pytest.mark.asyncio
-async def test_emit_answer_chunk_persists_running_event(publisher_bundle) -> None:
+async def test_emit_answer_chunk_returns_transient_event_without_persisting(publisher_bundle) -> None:
     db_session: AsyncSession = publisher_bundle["db"]
     publisher: DbEventPublisher = publisher_bundle["publisher"]
     message: MessageModel = publisher_bundle["message"]
@@ -242,15 +242,17 @@ async def test_emit_answer_chunk_persists_running_event(publisher_bundle) -> Non
 
     assert result["type"] == "answer_chunk"
     assert result["message_status"] == "running"
-    stored_event = await db_session.scalar(
-        select(MessageEventModel)
-        .where(MessageEventModel.message_id == message.id)
-        .order_by(MessageEventModel.sequence.desc())
+    assert result["transient"] is True
+    assert result["sequence"] is None
+    event_count = await db_session.scalar(
+        select(func.count()).select_from(MessageEventModel).where(
+            MessageEventModel.message_id == message.id
+        )
     )
-    assert stored_event is not None
-    assert stored_event.event_type == "answer_chunk"
-    assert stored_event.source == "assistant"
-    assert stored_event.display_text == "hello"
+    refreshed_message = await db_session.get(MessageModel, message.id)
+    assert event_count == 0
+    assert refreshed_message is not None
+    assert refreshed_message.status == "queued"
 
 
 @pytest.mark.asyncio
@@ -284,6 +286,26 @@ async def test_fail_persists_failed_event_and_error_summary(publisher_bundle) ->
     assert refreshed_message.finished_at is not None
     assert refreshed_job.status == "failed"
     assert refreshed_job.error == "boom"
+
+
+@pytest.mark.asyncio
+async def test_failed_summary_persists_final_answer_content(publisher_bundle) -> None:
+    db_session: AsyncSession = publisher_bundle["db"]
+    publisher: DbEventPublisher = publisher_bundle["publisher"]
+    message: MessageModel = publisher_bundle["message"]
+
+    await publisher.publish(
+        {"type": "failed", "final_answer": "任务失败：依赖安装失败", "error": "npm install failed"},
+        status="failed",
+        source="assistant",
+        display_text="任务失败：依赖安装失败",
+    )
+
+    refreshed_message = await db_session.get(MessageModel, message.id)
+    assert refreshed_message is not None
+    assert refreshed_message.status == "failed"
+    assert refreshed_message.content == "任务失败：依赖安装失败"
+    assert refreshed_message.error_summary == "npm install failed"
 
 
 @pytest.mark.asyncio

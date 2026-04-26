@@ -5,7 +5,7 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import Depends
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.event_publisher import DbEventPublisher
@@ -31,6 +31,8 @@ from app.schema.session_schema import (
     MessageEventsResponseSchema,
     RetryMessageAcceptedSchema,
     SendMessageAcceptedSchema,
+    SessionListResponseSchema,
+    SessionSchema,
 )
 from app.service.upload_service import UploadService
 from app.worker.workflow_worker import notify_workflow_jobs
@@ -59,6 +61,57 @@ class SessionService:
         self.storage = storage
         self.sandbox_manager = sandbox_manager
         self.upload_service = upload_service
+
+    async def list_sessions(self, user_id: uuid.UUID) -> SessionListResponseSchema:
+        sessions = (
+            await self._db.execute(
+                select(SessionModel)
+                .where(SessionModel.user_id == user_id)
+                .order_by(
+                    desc(func.coalesce(SessionModel.last_message_at, SessionModel.updated_at)),
+                    desc(SessionModel.created_at),
+                )
+            )
+        ).scalars().all()
+
+        items = [await self._build_session_schema(session) for session in sessions]
+        return SessionListResponseSchema(items=items, total=len(items))
+
+    async def get_session(
+        self,
+        *,
+        session_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> SessionSchema:
+        session = await self._require_session_access(session_id=session_id, user_id=user_id)
+        return await self._build_session_schema(session)
+
+    async def create_session(
+        self,
+        *,
+        user_id: uuid.UUID,
+        title: str | None = None,
+    ) -> SessionSchema:
+        normalized_title = title.strip() if title else None
+        session = SessionModel(
+            user_id=user_id,
+            title=normalized_title or "新会话",
+            last_message_at=datetime.now(UTC),
+        )
+        self._db.add(session)
+        await self._db.commit()
+        await self._db.refresh(session)
+        return await self._build_session_schema(session)
+
+    async def delete_session(
+        self,
+        *,
+        session_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> None:
+        session = await self._require_session_access(session_id=session_id, user_id=user_id)
+        await self._db.delete(session)
+        await self._db.commit()
 
     async def create_message_job(
         self,
@@ -340,6 +393,21 @@ class SessionService:
             raise BadRequestError("尚未配置 LLM，请先完成模型配置")
         return config
 
+    async def _require_session_access(
+        self,
+        *,
+        session_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> SessionModel:
+        session = await self._db.scalar(
+            select(SessionModel).where(SessionModel.id == session_id)
+        )
+        if session is None:
+            raise NotFoundError("会话不存在")
+        if session.user_id != user_id:
+            raise ForbiddenError("无权访问该会话")
+        return session
+
     async def _get_or_create_session(
         self,
         session_id: str | uuid.UUID,
@@ -404,6 +472,38 @@ class SessionService:
         )
         if active_job_id is not None:
             raise ConflictError("当前会话已有任务正在执行，请等待完成后再发送")
+
+    async def _build_session_schema(self, session: SessionModel) -> SessionSchema:
+        active_job = await self._db.scalar(
+            select(WorkflowJobModel)
+            .where(
+                WorkflowJobModel.session_id == session.id,
+                WorkflowJobModel.status.in_(_ACTIVE_JOB_STATUSES),
+            )
+            .order_by(WorkflowJobModel.created_at.desc())
+            .limit(1)
+        )
+        latest_message = await self._db.scalar(
+            select(MessageModel)
+            .where(MessageModel.session_id == session.id)
+            .order_by(MessageModel.sequence.desc())
+            .limit(1)
+        )
+
+        status = "idle"
+        if active_job is not None:
+            status = active_job.status
+        elif latest_message is not None:
+            status = latest_message.status
+
+        return SessionSchema(
+            id=session.id,
+            title=session.title,
+            status=status,
+            last_message=latest_message.content if latest_message is not None else None,
+            created_at=session.created_at,
+            updated_at=session.updated_at,
+        )
 
     async def _load_attachments_for_send(
         self,

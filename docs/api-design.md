@@ -274,8 +274,9 @@ data: {"sequence": 15, "type": "completed", "status": "completed", ...}
 
 说明：
 
-- 这个接口返回的是消息区域需要展示的完整事件时间线
-- `tool_called` / `tool_result` / `thinking` / `answer_chunk` 等都在这里
+- 这个接口返回的是消息区域需要展示的持久化事件时间线
+- `tool_called` / `tool_result` / `thinking` 等关键过程事件都在这里
+- `answer_chunk` 属于实时 SSE 瞬态事件，不写入数据库；历史消息正文读取 `messages.content`
 - 顶部步骤栏不要依赖回放全量事件重建，而是优先读取由 `message_steps` 聚合得到的 `plan_steps`
 
 ---

@@ -20,21 +20,22 @@ from test.phase4_helpers import (
 )
 
 
-class _FakeStructuredLLM:
-    def __init__(self, result) -> None:
-        self._result = result
+class _FakeTextLLM:
+    def __init__(self, content: str) -> None:
+        self._content = content
+        self.messages = []
+
+    async def ainvoke(self, messages):
+        self.messages = messages
+        return SimpleNamespace(content=self._content)
+
+
+class _FakeLLM:
+    def __init__(self, content: str) -> None:
+        self._content = content
 
     async def ainvoke(self, _messages):
-        return self._result
-
-
-class _FakeStreamingLLM:
-    def __init__(self, chunks: list[str]) -> None:
-        self._chunks = chunks
-
-    async def astream(self, _messages):
-        for chunk in self._chunks:
-            yield SimpleNamespace(content=chunk)
+        return SimpleNamespace(content=self._content)
 
 
 class _FakeReactAgent:
@@ -60,18 +61,19 @@ async def test_plan_node_publishes_thinking_and_plan_created(monkeypatch) -> Non
                 {**attachments[0], "summary": "notes.txt 文本摘要：这是解析后的内容", "content": "这是解析后的内容"}
             ]
 
-    result = SimpleNamespace(
-        summary="先初始化项目，再安装依赖并启动预览",
-        steps=[
-            SimpleNamespace(title="初始化项目", description="创建 React/Vite 工程"),
-            SimpleNamespace(title="启动预览", description="安装依赖并返回 preview_url"),
-        ],
+    prompt_llm = _FakeTextLLM(
+        """{"summary":"先初始化项目，再安装依赖并启动预览","steps":[{"title":"初始化项目","description":"创建 React/Vite 工程"},{"title":"启动预览","description":"安装依赖并返回 preview_url"}]}"""
     )
     monkeypatch.setattr(plan_node_module, "AttachmentParser", _FakeAttachmentParser)
     monkeypatch.setattr(
         plan_node_module.LLMBuilder,
         "build_structured",
-        lambda _cfg, _schema: _FakeStructuredLLM(result),
+        lambda _cfg, _schema: pytest.fail("plan_node should not call response_format"),
+    )
+    monkeypatch.setattr(
+        plan_node_module.LLMBuilder,
+        "build",
+        lambda _cfg: prompt_llm,
     )
 
     publisher = FakeEventPublisher()
@@ -88,6 +90,35 @@ async def test_plan_node_publishes_thinking_and_plan_created(monkeypatch) -> Non
     assert publisher.events[1]["event"]["type"] == "plan_created"
     assert publisher.replaced_plans[0][0]["description"] == "创建 React/Vite 工程"
     assert output["attachments"][0]["content"] == "这是解析后的内容"
+
+
+@pytest.mark.asyncio
+async def test_plan_node_extracts_prompt_json_from_code_fence(monkeypatch) -> None:
+    prompt_llm = _FakeTextLLM(
+        """```json
+{"summary":"使用提示词 JSON 完成规划","steps":[{"title":"搭建页面","description":"创建 React 页面并启动预览"}]}
+```"""
+    )
+    monkeypatch.setattr(
+        plan_node_module.LLMBuilder,
+        "build_structured",
+        lambda _cfg, _schema: pytest.fail("plan_node should not call response_format"),
+    )
+    monkeypatch.setattr(
+        plan_node_module.LLMBuilder,
+        "build",
+        lambda _cfg: prompt_llm,
+    )
+
+    publisher = FakeEventPublisher()
+    state = make_state(event_publisher=publisher)
+
+    output = await plan_node_module.plan_node(state)
+
+    assert output["message_status"] == "running"
+    assert output["plan_steps"][0]["description"] == "创建 React 页面并启动预览"
+    assert publisher.events[-1]["event"]["summary"] == "使用提示词 JSON 完成规划"
+    assert "只能返回一个合法 JSON 对象" in prompt_llm.messages[0].content
 
 
 @pytest.mark.asyncio
@@ -149,17 +180,18 @@ async def test_execute_node_marks_step_failed_when_agent_errors(monkeypatch) -> 
 
 @pytest.mark.asyncio
 async def test_replan_node_rebuilds_remaining_steps(monkeypatch) -> None:
-    result = SimpleNamespace(
-        summary="补充重新安装依赖和重启预览步骤",
-        steps=[
-            SimpleNamespace(title="重新安装依赖", description="再次执行 npm install"),
-            SimpleNamespace(title="重新启动预览", description="执行 npm run dev 并校验 preview_url"),
-        ],
+    prompt_llm = _FakeTextLLM(
+        """{"summary":"补充重新安装依赖和重启预览步骤","steps":[{"title":"重新安装依赖","description":"再次执行 npm install"},{"title":"重新启动预览","description":"执行 npm run dev 并校验 preview_url"}]}"""
     )
     monkeypatch.setattr(
         replan_node_module.LLMBuilder,
         "build_structured",
-        lambda _cfg, _schema: _FakeStructuredLLM(result),
+        lambda _cfg, _schema: pytest.fail("replan_node should not call response_format"),
+    )
+    monkeypatch.setattr(
+        replan_node_module.LLMBuilder,
+        "build",
+        lambda _cfg: prompt_llm,
     )
 
     publisher = FakeEventPublisher()
@@ -186,11 +218,49 @@ async def test_replan_node_rebuilds_remaining_steps(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_summarize_node_streams_answer_chunks_and_completes(monkeypatch) -> None:
+async def test_replan_node_extracts_prompt_json_with_text_prefix(monkeypatch) -> None:
+    prompt_llm = _FakeTextLLM(
+        """模型输出：
+{"summary":"绕过结构化接口后继续重规划","steps":[{"title":null,"description":"重新安装依赖并再次启动预览"}]}
+"""
+    )
+    monkeypatch.setattr(
+        replan_node_module.LLMBuilder,
+        "build_structured",
+        lambda _cfg, _schema: pytest.fail("replan_node should not call response_format"),
+    )
+    monkeypatch.setattr(
+        replan_node_module.LLMBuilder,
+        "build",
+        lambda _cfg: prompt_llm,
+    )
+
+    publisher = FakeEventPublisher()
+    state = make_state(
+        plan_steps=[
+            make_plan_step(1, "创建项目", status="completed", result_summary="项目已创建"),
+            make_plan_step(2, "安装依赖", status="failed", result_summary="npm install failed"),
+        ],
+        current_step_index=1,
+        current_error="npm install failed",
+        step_results=[make_step_result(1, "项目已创建")],
+        event_publisher=publisher,
+    )
+
+    output = await replan_node_module.replan_node(state)
+
+    assert output["replan_count"] == 1
+    assert output["plan_steps"][1]["description"] == "重新安装依赖并再次启动预览"
+    assert publisher.events[-1]["event"]["summary"] == "绕过结构化接口后继续重规划"
+    assert "只能返回一个合法 JSON 对象" in prompt_llm.messages[0].content
+
+
+@pytest.mark.asyncio
+async def test_summarize_node_persists_only_final_answer_and_completes(monkeypatch) -> None:
     monkeypatch.setattr(
         summarize_node_module.LLMBuilder,
         "build",
-        lambda _cfg, streaming=False: _FakeStreamingLLM(["网站已生成。", "请访问 https://preview.example.com"]),
+        lambda _cfg: _FakeLLM("网站已生成。请访问 https://preview.example.com"),
     )
 
     publisher = FakeEventPublisher()
@@ -207,5 +277,5 @@ async def test_summarize_node_streams_answer_chunks_and_completes(monkeypatch) -
 
     assert output["message_status"] == "completed"
     assert output["final_answer"] == "网站已生成。请访问 https://preview.example.com"
-    assert publisher.answer_chunks == ["网站已生成。", "请访问 https://preview.example.com"]
+    assert publisher.answer_chunks == []
     assert publisher.events[-1]["event"]["type"] == "completed"

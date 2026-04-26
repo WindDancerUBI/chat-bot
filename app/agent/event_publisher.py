@@ -74,12 +74,22 @@ class DbEventPublisher:
         }
 
     async def emit_answer_chunk(self, chunk: str) -> dict[str, Any]:
-        return await self.publish(
-            {"type": "answer_chunk", "chunk": chunk},
-            status="running",
-            source="assistant",
-            display_text=chunk,
-        )
+        return {
+            "id": None,
+            "sequence": None,
+            "type": "answer_chunk",
+            "source": "assistant",
+            "message_status": "running",
+            "step_index": None,
+            "display_text": chunk,
+            "event_data": {
+                "type": "answer_chunk",
+                "chunk": chunk,
+                "message_id": str(self._message_id),
+                "transient": True,
+            },
+            "transient": True,
+        }
 
     async def replace_plan(self, steps: list[PlanStep]) -> list[dict[str, Any]]:
         await self._db.execute(
@@ -231,6 +241,7 @@ class DbEventPublisher:
             message.finished_at = now
         if status == "failed":
             message.error_summary = str(event.get("error") or event.get("message") or "执行失败")
+            message.content = event.get("final_answer") or message.content
         if status == "completed":
             message.content = event.get("final_answer") or message.content
             message.error_summary = None

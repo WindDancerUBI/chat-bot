@@ -8,7 +8,7 @@
 前端展示约定：
 
 - 会话消息上方的**步骤列表**只展示 assistant message 对应的 `message_steps`（接口层可聚合返回为 `plan_steps`）
-- 会话消息区域展示该 assistant message 对应的全部 `message_events`
+- 会话消息区域展示该 assistant message 对应的持久化 `message_events`
 - 因此，`message_steps` 是步骤栏状态表，`message_events` 是消息区域时间线；不要靠回放全量事件来重建步骤栏
 
 ---
@@ -74,7 +74,8 @@ data: {JSON 对象}\n\n
 
 - `plan_created` / `plan_updated`：更新顶部步骤栏整体快照，同时进入消息区域事件流
 - `step_started` / `step_completed` / `step_failed`：更新顶部步骤栏中对应步骤状态，同时进入消息区域事件流
-- `thinking` / `tool_called` / `tool_result` / `answer_chunk` / `attachments_uploaded`：只用于消息区域展示
+- `thinking` / `tool_called` / `tool_result` / `attachments_uploaded`：持久化到消息区域事件流
+- `answer_chunk` 只适合作为实时 SSE 瞬态事件，不写入 `message_events`；历史恢复以 `messages.content` 和终态事件为准
 - 前端重新登录时，优先读取 `message_steps`（或后端聚合后的 `plan_steps`）渲染步骤栏，再读取 `message_events` 渲染消息区域
 
 ---
@@ -306,9 +307,9 @@ ReAct Agent 调用工具时发送，展示在消息区域事件流中。
 
 ---
 
-### 3.12 `answer_chunk` — 最终答案流式 token
+### 3.12 `answer_chunk` — 最终答案流式 token（瞬态）
 
-Summarizer 节点流式生成最终答案时，逐 token 发送。
+如后续启用前端逐字显示，可由 Summarizer 节点在当前 SSE 连接内逐 token 发送。
 
 ```json
 {
@@ -318,7 +319,9 @@ Summarizer 节点流式生成最终答案时，逐 token 发送。
 }
 ```
 
-前端收到连续 `answer_chunk` 后，将 `content` 拼接渲染为最终 Markdown 回复。
+前端收到连续 `answer_chunk` 后，可以将 `content` 拼接渲染为运行中的 Markdown 回复。
+
+该事件只用于当前 SSE 连接的实时体验，不写入 `message_events`，也不参与历史回放。最终回答只持久化到 `messages.content`，终态 `completed` / `error` 事件中也会带完整 `final_answer` 或错误摘要。
 
 ---
 
@@ -351,7 +354,7 @@ Summarizer 节点流式生成最终答案时，逐 token 发送。
 {
   "type": "completed",
   "message_id": "uuid-string",
-  "final_answer": "完整的最终回复内容（也可由前端拼接 answer_chunk 得到）",
+  "final_answer": "完整的最终回复内容",
   "duration_ms": 45230,
   "total_steps": 5,
   "completed_steps": 5,
@@ -423,27 +426,24 @@ Plan Agent 阶段
   └── data: {"type": "step_completed", "step_index": 4, ...}
 
 总结阶段
-  └── data: {"type": "answer_chunk", "content": "我已成功"}
-  └── data: {"type": "answer_chunk", "content": "创建了一个"}
-  └── data: {"type": "answer_chunk", "content": "数据可视化网页..."}
-  ... (更多 chunk)
+  └── data: {"type": "completed", "final_answer": "我已成功创建了一个数据可视化网页...", ...}
 
 后处理
   └── data: {"type": "attachments_uploaded", "files": [...]}
-  └── data: {"type": "completed", "total_steps": 5, ...}
 ```
 
 ---
 
-## 5. 事件持久化与历史回放（PostgreSQL 单源）
+## 5. 事件持久化与历史回放（PostgreSQL 为持久化状态源）
 
 ### 5.1 设计思路
 
-SSE 事件流本身是一次性的，但消息执行必须是**可持续、可回放、与页面连接解耦**的。因此本方案采用 PostgreSQL 单一状态源：
+SSE 事件流本身是一次性的，但消息执行必须是**可持续、可回放、与页面连接解耦**的。因此本方案采用 PostgreSQL 作为持久化状态源：
 
-- Worker 执行过程中，所有事件统一写入 `message_events`
+- Worker 执行过程中，关键状态事件统一写入 `message_events`
+- 高频文本增量（如 `answer_chunk`）不写入数据库，只允许作为实时 SSE 瞬态事件；最终答案写入 `messages.content`
 - `workflow_jobs` 负责后台执行、状态跟踪和失败重试
-- SSE 订阅端不参与执行，只从数据库读取 `after_sequence` 之后的事件
+- SSE 订阅端不参与执行，当前只从数据库读取 `after_sequence` 之后的持久化事件
 - 用户关闭页面后，后台 worker 继续运行；重新登录时直接回放历史消息和历史事件
 - 如果用户重试同一条失败或取消的 assistant message，服务端会先删除该 message 旧的 `message_steps` 与 `message_events`，再从 `queued` 重新开始；历史回放只针对最新这一轮执行
 - 因为旧事件会被清空，所以重试后的第一条事件仍然是 `queued`，`sequence` 从 1 重新开始
@@ -497,14 +497,14 @@ Authorization: Bearer <jwt_token>
 }
 ```
 
-前端在渲染历史消息详情时，直接调用该接口获取完整事件序列，按 `sequence` 升序回放，即可还原执行过程的每一步。
+前端在渲染历史消息详情时，直接调用该接口获取持久化事件序列，按 `sequence` 升序回放，即可还原执行过程的关键步骤。最终 assistant 回复正文从消息详情的 `content` 字段读取，不从 `answer_chunk` 回放拼接。
 
 ### 5.4 断线重连机制
 
 前端重连时只需要记住自己已经消费到的 `last_sequence`：
 
 1. 调用 `GET /events/stream?after_sequence=<last_sequence>`
-2. 服务端先补齐数据库中大于该序号的所有事件
+2. 服务端先补齐数据库中大于该序号的所有持久化事件
 3. 若消息仍处于 `queued/running`，继续轮询数据库获取新事件
 4. 若已出现 `completed/error/cancelled` 终态事件且无新数据，关闭 SSE 连接
 

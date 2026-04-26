@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.agent.builder import LLMBuilder
 from app.agent.state import AgentState, PlanStep
+from app.agent.structured_output import invoke_prompt_structured
 
 REPLAN_SYSTEM_PROMPT = """你是一个任务重规划专家。
 请基于失败步骤、最近错误和已完成结果，重新规划剩余步骤。
@@ -15,6 +16,18 @@ REPLAN_SYSTEM_PROMPT = """你是一个任务重规划专家。
 1. 已完成的步骤不要重做。
 2. 如果是网站或前端任务，优先围绕依赖安装失败、构建失败、预览启动失败进行修正。
 3. 输出只包含剩余步骤，不要重复已完成步骤。
+4. 只能输出 JSON 对象，不要 Markdown，不要额外解释。
+
+输出格式：
+{
+  "summary": "一句话概括重规划思路",
+  "steps": [
+    {
+      "title": "步骤标题",
+      "description": "后续剩余步骤说明"
+    }
+  ]
+}
 """
 
 
@@ -29,15 +42,17 @@ class ReplanOutput(BaseModel):
 
 
 async def replan_node(state: AgentState) -> dict[str, Any]:
-    llm = LLMBuilder.build_structured(state["llm_config"], ReplanOutput)
     failed_step = state["plan_steps"][state["current_step_index"]]
     completed_steps = [step for step in state["plan_steps"] if step["status"] == "completed"]
 
-    result = await llm.ainvoke(
+    result = await invoke_prompt_structured(
+        state["llm_config"],
+        ReplanOutput,
         [
             SystemMessage(content=REPLAN_SYSTEM_PROMPT),
             HumanMessage(content=_build_replan_prompt(state, failed_step)),
-        ]
+        ],
+        builder=LLMBuilder,
     )
 
     rebuilt_steps = list(completed_steps)

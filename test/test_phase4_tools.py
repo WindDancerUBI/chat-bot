@@ -127,6 +127,7 @@ async def test_browser_tools_search_and_preview(monkeypatch) -> None:
     assert preview_result["url"] == "https://preview.example.com"
     assert context.preview_urls == ["https://preview.example.com"]
     assert sandbox_manager.preview_registrations[0]["url"] == "https://preview.example.com"
+    assert any(event["event"]["type"] == "preview_url" for event in publisher.events)
 
 
 @pytest.mark.asyncio
@@ -236,6 +237,11 @@ async def test_file_tools_read_write_and_list() -> None:
     assert write_result["path"] == "/home/user/src/index.ts"
     assert read_result["content"] == "hello"
     assert list_result == [{"name": "index.ts", "path": "/home/user/src/index.ts", "type": "file"}]
+    assert [event["event"]["type"] for event in publisher.events[:3]] == [
+        "tool_called",
+        "file_created",
+        "tool_result",
+    ]
 
 
 @pytest.mark.asyncio

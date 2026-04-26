@@ -8,7 +8,7 @@ from urllib.parse import quote_plus
 import httpx
 from langchain_core.tools import tool
 
-from .common import AgentToolContext, emit_tool_called, emit_tool_result
+from .common import AgentToolContext, emit_tool_called, emit_tool_result, run_db_guarded
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _RESULT_BLOCK_RE = re.compile(
@@ -82,7 +82,7 @@ def build_browser_tools(context: AgentToolContext) -> list[Any]:
         command: str,
         port: int = 3000,
     ) -> dict[str, Any]:
-        """在沙箱内启动预览服务并返回可访问 URL。"""
+        """在沙箱内启动预览服务，验证端口可访问，并返回可访问 URL。"""
         await emit_tool_called(
             context,
             tool_group="browser",
@@ -90,14 +90,33 @@ def build_browser_tools(context: AgentToolContext) -> list[Any]:
             args={"command": command, "port": port},
         )
         url = await context.sandbox.start_preview_server(port=port, command=command)
-        await context.sandbox_manager.register_preview_sandbox(
-            context.session_id,
-            sandbox_id=context.sandbox.sandbox_id,
-            url=url,
+        await run_db_guarded(
+            context,
+            context.sandbox_manager.register_preview_sandbox(
+                context.session_id,
+                sandbox_id=context.sandbox.sandbox_id,
+                url=url,
+            ),
         )
         if url not in context.preview_urls:
             context.preview_urls.append(url)
         payload = {"url": url, "port": port, "command": command}
+        await run_db_guarded(
+            context,
+            context.event_publisher.publish(
+                {
+                    "type": "preview_url",
+                    "url": url,
+                    "port": port,
+                    "description": "网页应用预览",
+                    "step_index": context.step_index,
+                },
+                status="running",
+                step_index=context.step_index,
+                source="tool",
+                display_text=f"预览地址已生成：{url}",
+            ),
+        )
         await emit_tool_result(
             context,
             tool_group="browser",

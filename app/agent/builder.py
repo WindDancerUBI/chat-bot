@@ -25,7 +25,7 @@ class LLMBuilder:
             api_key=llm_config["api_key"],
             model=llm_config["model_name"],
             temperature=llm_config.get("temperature", 0.7),
-            model_kwargs={"max_tokens": llm_config.get("max_tokens", 2048)},
+            max_tokens=llm_config.get("max_tokens", 2048),
             streaming=streaming,
         )
 

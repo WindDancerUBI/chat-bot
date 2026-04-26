@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, cast
 
 from langchain_core.messages import HumanMessage
@@ -15,8 +16,9 @@ EXECUTE_SYSTEM_PROMPT = """你是一个任务执行专家。
 执行规则：
 1. 优先调用工具，不要虚构执行结果。
 2. 如果是网站或前端任务，必须准备运行时、安装依赖并启动可访问预览，而不是只生成代码文本。
-3. 如果步骤失败，返回清晰的失败原因，供后续重新规划使用。
-4. 每次回答都要围绕“当前步骤”的完成结果进行总结。
+3. 如果步骤失败，返回“失败类型 / 失败命令或工具 / 关键错误 / 建议修正”的摘要，供后续重新规划使用。
+4. 启动预览必须优先使用 start_preview_server 工具；该工具会验证 URL 可访问，成功后不要再用 lsof/netstat/ss 重复检查端口。
+5. 每次回答都要围绕“当前步骤”的完成结果进行总结。
 """
 
 
@@ -70,6 +72,7 @@ async def execute_node(state: AgentState) -> dict[str, Any]:
                     preview_urls=state["preview_urls"],
                     event_publisher=state["event_publisher"],
                     sandbox_root=state["sandbox_root"],
+                    db_lock=asyncio.Lock(),
                 )
             ),
             prompt=EXECUTE_SYSTEM_PROMPT,

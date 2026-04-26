@@ -4,8 +4,8 @@
 
 | 方法 | 路径 | 说明 | 认证 |
 |------|------|------|------|
-| POST | `/api/auth/register` | 用户注册 | 无 |
-| POST | `/api/auth/login` | 用户登录 | 无 |
+| POST | `/api/user/register` | 用户注册 | 无 |
+| POST | `/api/user/login` | 用户登录 | 无 |
 | GET | `/api/config/llm` | 获取 LLM 配置 | JWT |
 | PUT | `/api/config/llm` | 更新 LLM 配置 | JWT |
 | DELETE | `/api/config/llm` | 删除 LLM 配置 | JWT |
@@ -26,7 +26,7 @@
 
 ## 2. 认证相关
 
-### POST `/api/auth/register`
+### POST `/api/user/register`
 
 ```json
 // 请求体
@@ -45,7 +45,7 @@
 }
 ```
 
-### POST `/api/auth/login`
+### POST `/api/user/login`
 
 ```json
 // 请求体

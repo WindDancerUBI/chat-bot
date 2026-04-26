@@ -99,13 +99,21 @@ class SandboxClient:
             command,
             use_project_runtime=use_project_runtime,
         )
-        result = await self._sandbox.commands.run(
-            prepared_command,
-            background=background,
-            cwd=effective_cwd,
-            envs=envs,
-            timeout=timeout,
-        )
+        try:
+            result = await self._sandbox.commands.run(
+                prepared_command,
+                background=background,
+                cwd=effective_cwd,
+                envs=envs,
+                timeout=timeout,
+            )
+        except Exception as exc:
+            return {
+                "stdout": _get_exception_attr(exc, "stdout", ""),
+                "stderr": _get_exception_attr(exc, "stderr", str(exc)),
+                "exit_code": int(_get_exception_attr(exc, "exit_code", 1) or 1),
+                "error": str(exc),
+            }
         if background:
             return {"process": result, "stdout": None, "stderr": None, "exit_code": None}
         return {
@@ -284,3 +292,15 @@ class SandboxClient:
             ]
         )
         return f"{runtime_bootstrap} {command}"
+
+
+def _get_exception_attr(exc: Exception, name: str, default: Any) -> Any:
+    value = getattr(exc, name, None)
+    if value is not None:
+        return value
+    context = getattr(exc, "context", None)
+    if context is not None:
+        value = getattr(context, name, None)
+        if value is not None:
+            return value
+    return default

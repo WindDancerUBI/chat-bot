@@ -6,7 +6,7 @@ from .base import ObjectStorage
 
 @lru_cache(maxsize=1)
 def get_storage_client() -> ObjectStorage:
-    """根据 STORAGE_BACKEND 配置返回对应存储客户端（单例）"""
+    """根据 STORAGE_TYPE 配置返回对应存储客户端（单例）"""
     settings = get_settings()
     storage_type = settings.storage_type.lower()
 

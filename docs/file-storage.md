@@ -192,7 +192,7 @@ from functools import lru_cache
 def get_storage_client() -> ObjectStorage:
     """根据配置返回对应的存储客户端（单例）"""
     settings = get_settings()
-    backend = settings.STORAGE_BACKEND.lower()
+    backend = settings.STORAGE_TYPE.lower()
 
     if backend == "cos":
         from app.storage.cos_storage import COSStorage
@@ -211,7 +211,7 @@ def get_storage_client() -> ObjectStorage:
             bucket=settings.OSS_BUCKET,
         )
     else:
-        raise ValueError(f"不支持的存储后端: {backend}，请设置 STORAGE_BACKEND=cos 或 oss")
+        raise ValueError(f"不支持的存储后端: {backend}，请设置 STORAGE_TYPE=cos 或 oss")
 ```
 
 ---

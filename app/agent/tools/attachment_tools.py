@@ -5,7 +5,7 @@ from typing import Any
 
 from langchain_core.tools import tool
 
-from .common import AgentToolContext, emit_tool_called, emit_tool_result, resolve_attachment, sanitize_path
+from .common import AgentToolContext, emit_tool_called, emit_tool_result, resolve_attachment, run_db_guarded, sanitize_path
 
 
 def build_attachment_tools(context: AgentToolContext) -> list[Any]:
@@ -50,11 +50,14 @@ def build_attachment_tools(context: AgentToolContext) -> list[Any]:
         target_path = sanitize_path(path, context.sandbox_root)
         await emit_tool_called(context, tool_group="attachment", tool_name="upload_sandbox_file", args={"path": target_path})
         content = await context.sandbox.read_file(target_path)
-        record = await context.upload_service.upload_sandbox_output(
-            session_id=context.session_id,
-            message_id=context.message_id,
-            file_name=os.path.basename(target_path),
-            file_content=content,
+        record = await run_db_guarded(
+            context,
+            context.upload_service.upload_sandbox_output(
+                session_id=context.session_id,
+                message_id=context.message_id,
+                file_name=os.path.basename(target_path),
+                file_content=content,
+            ),
         )
         payload = {
             "attachment_id": str(record.id),

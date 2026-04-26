@@ -319,7 +319,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   - `build_structured(llm_config: dict, schema)`：供 plan/replan 节点做结构化输出
   - `get_llm_from_db(user_id, db)`：从用户配置读取并构建模型
   - `detect_capabilities(llm_config)`：至少区分是否支持多模态输入
-  - `streaming=True` 仅用于总结节点与需要 token 级输出的场景
+  - `streaming=True` 仅用于未来需要实时 token 级输出且不落库的场景
 
 **注意事项**：
 
@@ -686,10 +686,10 @@ dependencies = [
 ```
 
 ```bash
-uv add langgraph langchain-community \
-       e2b-code-interpreter cos-python-sdk-v5 oss2 \
-       python-multipart aiofiles
+uv add langgraph langchain-community oss2 python-multipart aiofiles pydantic-settings
 ```
+
+当前状态：`pyproject.toml` 与 `uv.lock` 已同步 Phase 7 依赖。
 
 #### 7.2 环境变量
 
@@ -700,12 +700,14 @@ uv add langgraph langchain-community \
 E2B_API_KEY=e2b_xxxx
 
 # 对象存储
-STORAGE_BACKEND=cos
+STORAGE_TYPE=cos
 COS_SECRET_ID=AKIDxxxx
 COS_SECRET_KEY=xxxx
 COS_REGION=ap-shanghai
 COS_BUCKET=chat-bot-files-xxxx
 ```
+
+当前状态：`.env.dev` 已具备 E2B 与对象存储配置；实际密钥不写入文档。
 
 #### 7.3 端到端测试场景
 
@@ -725,24 +727,30 @@ COS_BUCKET=chat-bot-files-xxxx
 | 失败消息点击重试                | 旧 steps/events/沙箱产物被清理，同一 message_id 从 sequence=1 重跑 |
 | 网站任务重试                    | 旧 preview 不再显示，新一轮执行重新返回 preview_url |
 
+当前自动化覆盖：
+
+- `test/test_phase4_tools.py` 覆盖 `tool_called` / `tool_result`、`file_created`、`preview_url`、附件读取下载上传。
+- `test/test_phase7_integration.py` 覆盖 LLM 未配置 400、活动 job 冲突 409、失败后 retry 清理旧事件并从 `sequence=1` 重跑、历史详情恢复最新 preview。
+- 真实 E2B + 真实 LLM 的 React/Vite、Next.js、CSV 绘图慢速 E2E 尚未固化为默认测试，应作为带环境变量的手动/慢测试执行。
+
 #### 7.4 Prompt 调优重点
 
-- [ ] Plan Node：补充 GUI 类任务强制 Web 化规则（贪吃蛇 / 计算器等）
-- [ ] Plan Node：React / Next.js / Vite 等重型框架任务步骤中明确标注“安装依赖（耗时约30秒）”
-- [ ] Execute Node：步骤失败时的错误摘要格式，使 replan_node 能精准定位问题
-- [ ] Summarize Node：有预览 URL 时，在最终答案中明确告知用户如何查看
-- [ ] Re-Plan Node：针对构建失败、端口未监听、依赖缺失、运行时版本错误给出可操作的修正步骤
+- [X] Plan Node：补充 GUI 类任务强制 Web 化规则（贪吃蛇 / 计算器等）
+- [X] Plan Node：React / Next.js / Vite 等重型框架任务步骤中明确标注“安装依赖（耗时约30秒）”
+- [X] Execute Node：步骤失败时的错误摘要格式，使 replan_node 能精准定位问题
+- [X] Summarize Node：有预览 URL 时，在最终答案中明确告知用户如何查看
+- [X] Re-Plan Node：针对构建失败、端口未监听、依赖缺失、运行时版本错误给出可操作的修正步骤
 
 #### 7.5 性能优化
 
-- [ ] `SandboxClient` 实例在同一次 `run_workflow` 中复用（不重复创建沙箱）
-- [ ] 快照打包时排除 `node_modules` 和 `__pycache__`：
+- [X] `SandboxClient` 实例在同一次 `run_workflow` 中复用（不重复创建沙箱）
+- [X] 快照打包时排除 `node_modules` 和 `__pycache__`：
 
   ```bash
   tar --exclude='*/node_modules' --exclude='*/__pycache__' \
       --exclude='*.pyc' -czf /tmp/snapshot.tar.gz -C /home/user .
   ```
-- [ ] SSE 订阅断开只结束当前连接，不取消后台 job；客户端重连时通过 `after_sequence` 续读事件
+- [X] SSE 订阅断开只结束当前连接，不取消后台 job；客户端重连时通过 `after_sequence` 续读事件
 - [ ] 网站任务可考虑对常见脚手架启用模板缓存，减少 `npm install` / `pnpm install` 冷启动时间
 
 #### 7.6 Phase 7 验收点
@@ -750,7 +758,7 @@ COS_BUCKET=chat-bot-files-xxxx
 - [ ] 普通问答、附件分析、网站任务三类主路径都能完整跑通
 - [ ] 用户终止后，同一条 message 可以重试，并看到全新的步骤栏和事件区
 - [ ] Next.js 或 React/Vite 网站任务可以稳定返回可访问预览地址
-- [ ] 用户重新登录后，session 历史、最新消息视图和事件时间线都能恢复
+- [X] 用户重新登录后，session 历史、最新消息视图和事件时间线都能恢复
 
 ---
 

@@ -10,7 +10,7 @@
 3. 执行中若遇到问题，触发 **Re-Plan**，更新剩余步骤
 4. 全部步骤完成后，**Summarizer** 汇总生成最终答案
 
-工作流运行期间，事件会统一写入 PostgreSQL `message_events` 表作为唯一事实来源。后台 worker 与 HTTP / SSE 连接解耦，前端只负责读取历史事件和订阅增量事件。
+工作流运行期间，关键状态事件会统一写入 PostgreSQL `message_events` 表作为持久化事实来源。后台 worker 与 HTTP / SSE 连接解耦，前端只负责读取历史事件和订阅增量事件；高频回答 chunk 不落库，最终回答以 `messages.content` 为准。
 
 ---
 
@@ -335,17 +335,12 @@ SUMMARIZE_SYSTEM_PROMPT = """你是一个任务总结专家。
 
 async def summarize_node(state: AgentState, config: RunnableConfig) -> dict:
     """
-    总结节点：流式生成最终答案，逐 token 推送 answer_chunk 事件
+    总结节点：生成最终答案，只持久化完整 final_answer
     """
     llm = _get_llm(config)
 
-    full_answer = ""
-    async for chunk in llm.astream(messages):
-        full_answer += chunk.content
-        await state["event_publisher"].publish({
-            "type": "answer_chunk",
-            "content": chunk.content,
-        }, status="running")
+    response = await llm.ainvoke(messages)
+    full_answer = response.content.strip()
 
     await state["event_publisher"].publish({
         "type": "completed",
@@ -446,7 +441,6 @@ class LLMBuilder:
             model=llm_config["model_name"],
             temperature=llm_config["temperature"],
             max_tokens=llm_config["max_tokens"],
-            streaming=True,  # 开启流式以支持逐 token 推送
         )
 ```
 

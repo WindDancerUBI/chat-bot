@@ -46,7 +46,7 @@ def test_llm_builder_build_sets_expected_chatopenai_args(monkeypatch) -> None:
     assert llm.kwargs["model"] == "gpt-4o-mini"
     assert llm.kwargs["temperature"] == 0.3
     assert llm.kwargs["streaming"] is True
-    assert llm.kwargs["model_kwargs"] == {"max_tokens": 4096}
+    assert llm.kwargs["max_tokens"] == 4096
 
 
 def test_llm_builder_build_structured_wraps_schema(monkeypatch) -> None:

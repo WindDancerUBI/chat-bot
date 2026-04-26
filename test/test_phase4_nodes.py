@@ -152,6 +152,32 @@ async def test_execute_node_completes_step_and_advances(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+async def test_execute_node_reuses_existing_sandbox_client(monkeypatch) -> None:
+    sandbox = FakeSandbox("sandbox-reused")
+    sandbox_manager = FakeSandboxManager(FakeSandbox("sandbox-unused"))
+    monkeypatch.setattr(execute_node_module.LLMBuilder, "build", lambda _cfg: object())
+    monkeypatch.setattr(execute_node_module, "build_tools", lambda _context: ["fake-tool"])
+    monkeypatch.setattr(
+        execute_node_module,
+        "create_react_agent",
+        lambda **_kwargs: _FakeReactAgent(text="继续使用已有沙箱完成步骤"),
+    )
+
+    output = await execute_node_module.execute_node(
+        make_state(
+            plan_steps=[make_plan_step(1, "继续修改页面", title="修改页面")],
+            sandbox_client=sandbox,
+            sandbox_manager=sandbox_manager,
+            event_publisher=FakeEventPublisher(),
+        )
+    )
+
+    assert output["sandbox_client"] is sandbox
+    assert output["sandbox_id"] == "sandbox-reused"
+    assert sandbox_manager.calls == 0
+
+
+@pytest.mark.asyncio
 async def test_execute_node_marks_step_failed_when_agent_errors(monkeypatch) -> None:
     sandbox = FakeSandbox("sandbox-failed")
     monkeypatch.setattr(execute_node_module.LLMBuilder, "build", lambda _cfg: object())

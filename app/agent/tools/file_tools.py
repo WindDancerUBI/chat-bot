@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import os
 from typing import Any
 
 from langchain_core.tools import tool
 
-from .common import AgentToolContext, emit_tool_called, emit_tool_result, sanitize_path
+from .common import AgentToolContext, emit_tool_called, emit_tool_result, run_db_guarded, sanitize_path
 
 
 def build_file_tools(context: AgentToolContext) -> list[Any]:
@@ -15,6 +16,22 @@ def build_file_tools(context: AgentToolContext) -> list[Any]:
         await emit_tool_called(context, tool_group="file", tool_name="write_file", args={"path": target_path})
         await context.sandbox.write_file(target_path, content)
         payload = {"path": target_path, "bytes": len(content.encode("utf-8"))}
+        await run_db_guarded(
+            context,
+            context.event_publisher.publish(
+                {
+                    "type": "file_created",
+                    "file_name": os.path.basename(target_path),
+                    "file_path": target_path,
+                    "file_size": payload["bytes"],
+                    "step_index": context.step_index,
+                },
+                status="running",
+                step_index=context.step_index,
+                source="tool",
+                display_text=f"已创建文件 {os.path.basename(target_path)}",
+            ),
+        )
         await emit_tool_result(context, tool_group="file", tool_name="write_file", result=payload)
         return payload
 

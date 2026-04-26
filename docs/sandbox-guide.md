@@ -413,5 +413,5 @@ OSS_ENDPOINT=oss-cn-shanghai.aliyuncs.com
 OSS_BUCKET=chat-bot-files
 
 # 存储后端选择
-STORAGE_BACKEND=cos  # cos | oss
+STORAGE_TYPE=cos  # cos | oss
 ```

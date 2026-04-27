@@ -10,7 +10,7 @@
 3. 执行中若遇到问题，触发 **Re-Plan**，更新剩余步骤
 4. 全部步骤完成后，**Summarizer** 汇总生成最终答案
 
-工作流运行期间，关键状态事件会统一写入 PostgreSQL `message_events` 表作为持久化事实来源。后台 worker 与 HTTP / SSE 连接解耦，前端只负责读取历史事件和订阅增量事件；高频回答 chunk 不落库，最终回答以 `messages.content` 为准。
+工作流运行期间，关键状态事件会先写入 Redis Stream 作为实时事实来源；当消息进入终态时，再批量归档到 PostgreSQL `message_events` 作为历史事实来源。后台 worker 与 HTTP / SSE 连接解耦，前端只负责读取历史事件和订阅增量事件；高频回答 chunk 不落库，最终回答以 `messages.content` 为准。
 
 ---
 
@@ -55,9 +55,10 @@ class AgentState(TypedDict):
     # 任务/事件发布
     job_id: str                  # workflow_jobs.id
     event_publisher: object      # 注入的 publish_event() 封装：
-                                 # 1) INSERT 到 message_events
+                                 # 1) XADD 到 Redis Stream
                                  # 2) 更新 messages.status / workflow_jobs.status
-                                 # 3) 供 SSE 订阅端按 sequence 增量读取
+                                 # 3) 终态时批量归档到 message_events
+                                 # 4) 供 SSE 订阅端按 sequence 增量读取
 ```
 
 ---

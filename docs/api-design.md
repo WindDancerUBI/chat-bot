@@ -188,7 +188,7 @@ Authorization: Bearer <jwt_token>
 - 未认证：返回 HTTP 401（不走 SSE）
 - LLM 未配置：返回 HTTP 400（不走 SSE）
 - 会话进行中（重复请求）：返回 HTTP 409
-- 工作流内部错误：写入 `message_events`，由历史接口和 SSE 订阅接口返回
+- 工作流内部错误：先写入 Redis Stream，并在消息进入终态时归档到 `message_events`，由历史接口和 SSE 订阅接口返回
 
 补充约定：
 
@@ -222,7 +222,7 @@ Authorization: Bearer <jwt_token>
 
 - 仅允许 `failed` 或 `cancelled` 状态的 assistant message 重试
 - 重试前若当前 session 已存在 `queued` / `running` / `retrying` 任务，返回 HTTP 409
-- 服务端先删除该 message 原有的 `message_steps` 与 `message_events`
+- 服务端先删除该 message 原有的 `message_steps`、`message_events` 以及 Redis Stream 中该 message 的运行态事件
 - 然后重置 `messages.content`、`messages.status`、`current_step_index`、`total_steps`、`error_summary`、`started_at`、`finished_at`
 - 同时重置关联 `workflow_job.status=queued`，并清空 `started_at`、`finished_at`、`error`
 - 重试执行时，沙箱从该 session 最近一次成功保存的快照恢复；失败执行留下但未持久化的临时状态不保留
@@ -255,8 +255,9 @@ data: {"sequence": 15, "type": "completed", "status": "completed", ...}
 说明：
 
 - SSE 订阅接口只负责读取事件，不负责启动工作流
+- SSE 在建立连接时会先补齐 `after_sequence` 之后的历史事件，再通过 Redis Stream 阻塞读取新事件，不再轮询 PostgreSQL
 - 如果用户离开页面，后台 worker 继续运行
-- 用户重新登录后，可先读取历史消息，再用 `after_sequence` 继续订阅
+- 用户重新登录后，可先读取历史消息；若消息仍在执行中，历史事件接口会补上 Redis 中尚未归档的事件，再用 `after_sequence` 继续订阅
 
 ### GET `/api/sessions/{session_id}/messages/{message_id}/events`
 
@@ -274,7 +275,9 @@ data: {"sequence": 15, "type": "completed", "status": "completed", ...}
 
 说明：
 
-- 这个接口返回的是消息区域需要展示的持久化事件时间线
+- 这个接口返回的是消息区域需要展示的关键事件时间线
+- 若消息已经终态，数据来自 PostgreSQL `message_events`
+- 若消息仍在执行中，接口会在 PostgreSQL 历史之后自动补上 Redis Stream 中尚未归档的事件
 - `tool_called` / `tool_result` / `thinking` 等关键过程事件都在这里
 - `answer_chunk` 属于实时 SSE 瞬态事件，不写入数据库；历史消息正文读取 `messages.content`
 - 顶部步骤栏不要依赖回放全量事件重建，而是优先读取由 `message_steps` 聚合得到的 `plan_steps`

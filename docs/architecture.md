@@ -8,8 +8,9 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 
 - 发消息接口只负责创建消息和入队任务
 - worker 被入队信号唤醒后从 PostgreSQL `workflow_jobs` 中抢占任务并持续执行
-- 关键状态事件统一写入 PostgreSQL `message_events`，高频文本增量不落库
-- 前端通过 SSE 订阅增量事件，或在重新登录后回放历史事件
+- 关键状态事件先写入 Redis Stream；高频文本增量仍然只作为瞬态 SSE 事件
+- 当消息进入终态（`completed` / `failed` / `cancelled`）时，再将本轮关键事件批量写入 PostgreSQL `message_events`
+- 前端通过 SSE 订阅 Redis Stream 实时事件，重新登录后通过历史接口回放 PostgreSQL 已落库事件；若消息仍在执行中，历史接口会自动补上 Redis 中尚未落库的事件
 
 因此，用户离开页面、断开 SSE、重新登录，都不会中断后端工作流。
 
@@ -47,16 +48,21 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
       │   PostgreSQL    │                    │ Workflow Worker │
       │ sessions   │                    │ 信号唤醒后抢占  │
       │ messages        │◄───────────────────┤ jobs 并执行     │
-      │ message_events  │   事件 / 状态 /    │ LangGraph       │
-      │ workflow_jobs   │   心跳 / 历史      └────────┬────────┘
+      │ message_events  │   终态归档 / 历史   │ LangGraph       │
+      │ workflow_jobs   │                    └────────┬────────┘
       └────────┬────────┘                             │ Tool Calls
          │                                      │
-         │ 历史回放 / 增量查询                   │
+         │ 历史回放                             │
      ┌──────▼──────┐         ┌──────────────┐  ┌───▼─────────┐
-     │ SSE 订阅端   │         │  E2B Sandbox │  │  存储服务    │
-     │ 从 DB 按序读 │         │ Browser/File │  │ 腾讯COS/OSS │
-     └─────────────┘         │ Shell/Code   │  └─────────────┘
-                     └──────────────┘
+     │ Redis Stream │◄────────┤  E2B Sandbox │  │  存储服务    │
+     │ 实时事件总线  │         │ Browser/File │  │ 腾讯COS/OSS │
+     └──────┬──────┘         │ Shell/Code   │  └─────────────┘
+            │                └──────────────┘
+            │ SSE 阻塞订阅 / 断线续读
+     ┌──────▼──────┐
+     │ SSE 订阅端   │
+     │ 从 Stream 读 │
+     └─────────────┘
 ```
 
 ---
@@ -68,11 +74,12 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 | Web 框架 | FastAPI | 异步 HTTP + SSE |
 | Agent 编排 | LangGraph | 状态机 + 工作流管理 |
 | LLM 集成 | LangChain | 统一 LLM 接口 |
-| 数据库 | PostgreSQL + SQLAlchemy | 持久化存储 + 任务队列 + 事件日志 |
+| 数据库 | PostgreSQL + SQLAlchemy | 持久化存储 + 任务队列 + 终态事件归档 |
+| 实时事件总线 | Redis Stream | 事件序列、阻塞订阅、运行中断线恢复 |
 | 后台执行 | Worker | 入队信号唤醒后从 `workflow_jobs` 抢占任务，保证离线继续执行 |
 | 沙箱 | E2B (e2b.dev) | 代码执行、文件操作、浏览器预览 |
 | 文件存储 | 腾讯 COS / 阿里 OSS | 附件 + 沙箱产物 |
-| 实时推送 | SSE (Server-Sent Events) + PostgreSQL 增量查询 | 事件订阅、历史回放、断线重连 |
+| 实时推送 | SSE (Server-Sent Events) + Redis Stream | 实时订阅、断线续读、终态后切换历史回放 |
 | Web 搜索 | Sandbox Browser Search | 在 E2B Playwright 浏览器中执行公开网页搜索 |
 
 ---
@@ -92,18 +99,18 @@ Chat-Bot 是一个类 Manus 的 Web AI Agent 应用后端，基于 **FastAPI + L
 
 ### 4.2.1 前端展示分层
 - **顶部步骤栏**：展示当前 assistant 消息的 `message_steps`（接口层可聚合返回为 `plan_steps`），用于稳定显示规划步骤及其当前状态
-- **消息事件区**：展示该 assistant 消息对应的持久化 `message_events`，包含 `thinking`、`agent_note`、`tool_called`、`tool_result`、`step_*`、`completed` 等事件；实时 `answer_chunk` 不进入历史事件表
+- **消息事件区**：展示该 assistant 消息对应的关键事件时间线。消息执行中优先来自 Redis Stream，终态后来自 PostgreSQL `message_events`；实时 `answer_chunk` 不进入历史事件表
 - 也就是说，步骤栏是“步骤状态表”，事件区是“执行时间线表”；两者都围绕同一条 assistant message 展开，但数据来源不同
 
 ### 4.3 SSE 事件流模块
 - 每个 Agent 节点、工具调用、步骤变化均生成标准化 SSE 事件
-- `message_events` 是关键执行事件的持久化事实来源，最终回答以 `messages.content` 为准
+- Redis Stream 是关键执行事件的实时事实来源，PostgreSQL `message_events` 是终态后的历史事实来源，最终回答以 `messages.content` 为准
 - `plan_created` / `plan_updated` 在写入事件的同时，要同步写入或覆盖 `message_steps`
 - `step_started` / `step_completed` / `step_failed` 在写入事件的同时，要同步更新对应 `message_steps.status`
-- `tool_called` / `tool_result` / `thinking` 等事件只写入 `message_events`，由消息事件区渲染，不再冗余保存到 `messages` 表
+- `tool_called` / `tool_result` / `thinking` 等事件只进入事件流与终态归档，不再冗余保存到 `messages` 表
 - `answer_chunk` 如需逐字体验，只能作为实时 SSE 瞬态事件；断线重连或查看历史时不回放 chunk，直接读取 assistant message 的 `content`
-- 前端断线重连或查看历史时，通过 `GET /api/sessions/{session_id}/messages/{id}/events` 回放持久化事件，通过 `GET /api/sessions/{session_id}/messages/{id}/events/stream` 订阅增量事件
-- SSE 订阅端先补齐 `after_sequence` 之后的历史，再按 `sequence` 增量查询新事件
+- 前端断线重连或查看历史时，通过 `GET /api/sessions/{session_id}/messages/{id}/events` 回放历史事件；若消息仍在执行中，接口会自动补齐 Redis Stream 中尚未归档的事件
+- `GET /api/sessions/{session_id}/messages/{id}/events/stream` 先补齐 `after_sequence` 之后的历史，再基于 Redis Stream 阻塞订阅新事件，不再轮询数据库
 - 用户离开页面不会取消后台工作流；重新登录后仍可读取完整消息和事件历史
 - 详见：[sse-events.md](./sse-events.md)
 

@@ -54,7 +54,11 @@ async def plan_node(state: AgentState) -> dict[str, Any]:
         display_text="正在规划任务步骤",
     )
 
-    prompt = _build_user_prompt(state["user_input"], attachments)
+    prompt = _build_user_prompt(
+        state["user_input"],
+        attachments,
+        state.get("messages", []),
+    )
     result = await invoke_prompt_structured(
         state["llm_config"],
         PlanOutput,
@@ -105,9 +109,19 @@ async def _prepare_attachments(state: AgentState) -> list[Any]:
     )
 
 
-def _build_user_prompt(user_input: str, attachments: list[dict[str, Any]]) -> str:
+def _build_user_prompt(
+    user_input: str,
+    attachments: list[dict[str, Any]],
+    history_messages: list[Any],
+) -> str:
+    sections = [f"用户当前请求：{user_input}"]
+
+    history_context = _build_history_context(history_messages)
+    if history_context:
+        sections.append(f"最近对话上下文：\n{history_context}")
+
     if not attachments:
-        return user_input
+        return "\n\n".join(sections)
 
     attachment_lines = []
     for attachment in attachments:
@@ -120,4 +134,40 @@ def _build_user_prompt(user_input: str, attachments: list[dict[str, Any]]) -> st
                 ]
             )
         )
-    return f"{user_input}\n\n附件上下文：\n" + "\n".join(attachment_lines)
+    sections.append("附件上下文：\n" + "\n".join(attachment_lines))
+    return "\n\n".join(sections)
+
+
+def _build_history_context(messages: list[Any], limit: int = 8) -> str:
+    rows: list[str] = []
+    for message in messages[-limit:]:
+        role = _extract_role(message)
+        text = _extract_text(message).strip()
+        if not text:
+            continue
+        rows.append(f"{role}: {text}")
+    return "\n".join(rows)
+
+
+def _extract_role(message: Any) -> str:
+    role = str(getattr(message, "type", "")).lower()
+    if role in {"human", "user"}:
+        return "用户"
+    if role in {"ai", "assistant"}:
+        return "助手"
+    return "系统"
+
+
+def _extract_text(message: Any) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+        return "\n".join(part for part in parts if part)
+    return str(content)

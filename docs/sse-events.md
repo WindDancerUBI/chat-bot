@@ -8,7 +8,7 @@
 前端展示约定：
 
 - 会话消息上方的**步骤列表**只展示 assistant message 对应的 `message_steps`（接口层可聚合返回为 `plan_steps`）
-- 会话消息区域展示该 assistant message 对应的持久化 `message_events`
+- 会话消息区域展示该 assistant message 对应的关键事件时间线：运行中来自 Redis Stream，终态后来自持久化 `message_events`
 - 因此，`message_steps` 是步骤栏状态表，`message_events` 是消息区域时间线；不要靠回放全量事件来重建步骤栏
 
 ---
@@ -434,21 +434,22 @@ Plan Agent 阶段
 
 ---
 
-## 5. 事件持久化与历史回放（PostgreSQL 为持久化状态源）
+## 5. 事件持久化与历史回放（Redis Stream 实时源 + PostgreSQL 历史源）
 
 ### 5.1 设计思路
 
-SSE 事件流本身是一次性的，但消息执行必须是**可持续、可回放、与页面连接解耦**的。因此本方案采用 PostgreSQL 作为持久化状态源：
+SSE 事件流本身是一次性的，但消息执行必须是**可持续、可回放、与页面连接解耦**的。因此本方案采用 Redis Stream 作为实时事件源，PostgreSQL 作为终态历史源：
 
-- Worker 执行过程中，关键状态事件统一写入 `message_events`
+- Worker 执行过程中，关键状态事件先写入 Redis Stream
 - 高频文本增量（如 `answer_chunk`）不写入数据库，只允许作为实时 SSE 瞬态事件；最终答案写入 `messages.content`
+- 当消息进入 `completed` / `failed` / `cancelled` 等终态时，再将当前消息的关键事件批量归档到 `message_events`
 - `workflow_jobs` 负责后台执行、状态跟踪和失败重试
-- SSE 订阅端不参与执行，当前只从数据库读取 `after_sequence` 之后的持久化事件
+- SSE 订阅端不参与执行；建立连接时先补齐历史，再通过 Redis Stream 阻塞读取新事件
 - 用户关闭页面后，后台 worker 继续运行；重新登录时直接回放历史消息和历史事件
 - 如果用户重试同一条失败或取消的 assistant message，服务端会先删除该 message 旧的 `message_steps` 与 `message_events`，再从 `queued` 重新开始；历史回放只针对最新这一轮执行
 - 因为旧事件会被清空，所以重试后的第一条事件仍然是 `queued`，`sequence` 从 1 重新开始
 
-这样可以避免 Redis / PostgreSQL 双写不一致，也避免把工作流生命周期绑在 HTTP 请求上。
+这样可以避免运行中持续轮询 PostgreSQL，也避免把工作流生命周期绑在 HTTP 请求上，同时仍然保留终态后的稳定历史回放。
 
 ### 5.2 单通道写入与读取流程
 
@@ -460,7 +461,7 @@ SessionService.create_message_job()
   ├── INSERT user message
   ├── INSERT assistant message(status=queued)
   ├── INSERT workflow_jobs(status=queued)
-  └── INSERT message_events(type=queued, sequence=1)
+  └── XADD Redis Stream(type=queued, sequence=1)
          │
          ▼
 Workflow Worker 抢占任务（FOR UPDATE SKIP LOCKED）
@@ -470,12 +471,14 @@ LangGraph 工作流执行
          │
          ▼
 SessionService.publish_event()
-  ├── INSERT INTO message_events
+  ├── XADD Redis Stream
   ├── UPDATE messages.status
   └── UPDATE workflow_jobs.status / updated_at
          │
-         ├──────────────► GET /events        （历史回放）
-         └──────────────► GET /events/stream （SSE 增量订阅）
+         └── 若命中终态事件：批量 INSERT INTO message_events
+         │
+         ├──────────────► GET /events        （历史回放，必要时补 Redis）
+         └──────────────► GET /events/stream （SSE + Redis Stream 阻塞订阅）
 ```
 
 `sequence` 字段从 1 开始单调递增，并对 `(message_id, sequence)` 建唯一约束。由于同一条 message 同时只允许一个活跃 worker，事件顺序可以由该 worker 本地维护；恢复执行时从数据库中的最大 `sequence` 续接。
@@ -497,7 +500,7 @@ Authorization: Bearer <jwt_token>
 }
 ```
 
-前端在渲染历史消息详情时，直接调用该接口获取持久化事件序列，按 `sequence` 升序回放，即可还原执行过程的关键步骤。最终 assistant 回复正文从消息详情的 `content` 字段读取，不从 `answer_chunk` 回放拼接。
+前端在渲染历史消息详情时，直接调用该接口获取事件序列，按 `sequence` 升序回放，即可还原执行过程的关键步骤。若消息仍未终态，接口会在已归档历史之后补上 Redis 中尚未归档的事件。最终 assistant 回复正文从消息详情的 `content` 字段读取，不从 `answer_chunk` 回放拼接。
 
 ### 5.4 断线重连机制
 

@@ -30,12 +30,15 @@ async def summarize_node(state: AgentState) -> dict[str, Any]:
     final_answer = _extract_response_text(response).strip()
     final_status = _resolve_final_status(state)
     event_type = "completed" if final_status == "completed" else "failed"
+    terminal_reason = _resolve_terminal_reason(state, final_status)
     await state["event_publisher"].publish(
         {
             "type": event_type,
             "final_answer": final_answer,
             "preview_urls": state["preview_urls"],
             "error": state.get("current_error"),
+            "is_terminal": True,
+            "terminal_reason": terminal_reason,
         },
         status=final_status,
         source="assistant",
@@ -81,3 +84,14 @@ def _resolve_final_status(state: AgentState) -> MessageStatus:
     if state.get("current_error") and has_failed_step:
         return "failed"
     return "completed"
+
+
+def _resolve_terminal_reason(state: AgentState, final_status: MessageStatus) -> str:
+    if final_status == "completed":
+        return "completed"
+
+    max_retries = int(state["agent_config"].get("max_retries", 3))
+    replan_count = int(state.get("replan_count", 0))
+    if replan_count >= max_retries and state.get("current_error"):
+        return "retry_exhausted"
+    return "failed"

@@ -4,11 +4,13 @@ from datetime import UTC, datetime
 import uuid
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.state import MessageStatus, PlanStep
-from app.model import MessageEventModel, MessageModel, MessageStepModel, SessionModel, WorkflowJobModel
+from app.lib.storage.redis import get_redis
+from app.model import MessageModel, MessageStepModel, SessionModel, WorkflowJobModel
+from app.service.message_event_store import MessageEventStore
 
 
 class DbEventPublisher:
@@ -19,11 +21,16 @@ class DbEventPublisher:
         session_id: uuid.UUID,
         message_id: uuid.UUID,
         job_id: uuid.UUID,
+        event_store: MessageEventStore | None = None,
     ) -> None:
         self._db = db
         self._session_id = session_id
         self._message_id = message_id
         self._job_id = job_id
+        redis_client = get_redis().client if get_redis().is_initialized else None
+        self._event_store = event_store or MessageEventStore(
+            db, redis_client=redis_client
+        )
 
     async def publish(
         self,
@@ -36,7 +43,6 @@ class DbEventPublisher:
     ) -> dict[str, Any]:
         event_type = str(event.get("type", "agent_note"))
         step = await self._get_step(step_index)
-        sequence = await self._next_sequence()
         message = await self._get_message()
         job = await self._get_job()
 
@@ -45,7 +51,7 @@ class DbEventPublisher:
         if step_index is not None:
             payload.setdefault("step_index", step_index)
 
-        message_event = MessageEventModel(
+        stored_event = await self._event_store.append(
             message_id=self._message_id,
             step_id=step.id if step is not None else None,
             event_type=event_type,
@@ -53,18 +59,22 @@ class DbEventPublisher:
             message_status=status,
             display_text=display_text,
             event_data=payload,
-            sequence=sequence,
         )
-        self._db.add(message_event)
 
-        await self._apply_message_status(message, status, step_index=step_index, event=payload)
+        await self._apply_message_status(
+            message, status, step_index=step_index, event=payload
+        )
         self._apply_job_status(job, status, payload)
         await self._touch_session()
+        if status in {"completed", "failed", "cancelled"}:
+            await self._event_store.persist_stream_to_database(
+                message_id=self._message_id
+            )
         await self._db.commit()
 
         return {
-            "id": str(message_event.id),
-            "sequence": sequence,
+            "id": str(stored_event.id),
+            "sequence": stored_event.sequence,
             "type": event_type,
             "source": source,
             "message_status": status,
@@ -93,7 +103,9 @@ class DbEventPublisher:
 
     async def replace_plan(self, steps: list[PlanStep]) -> list[dict[str, Any]]:
         await self._db.execute(
-            delete(MessageStepModel).where(MessageStepModel.message_id == self._message_id)
+            delete(MessageStepModel).where(
+                MessageStepModel.message_id == self._message_id
+            )
         )
 
         created_steps: list[dict[str, Any]] = []
@@ -182,14 +194,6 @@ class DbEventPublisher:
             display_text=message,
         )
 
-    async def _next_sequence(self) -> int:
-        current = await self._db.scalar(
-            select(func.max(MessageEventModel.sequence)).where(
-                MessageEventModel.message_id == self._message_id
-            )
-        )
-        return int(current or 0) + 1
-
     async def _get_message(self) -> MessageModel:
         message = await self._db.scalar(
             select(MessageModel).where(MessageModel.id == self._message_id)
@@ -240,7 +244,9 @@ class DbEventPublisher:
         if status in {"completed", "failed", "cancelled"}:
             message.finished_at = now
         if status == "failed":
-            message.error_summary = str(event.get("error") or event.get("message") or "执行失败")
+            message.error_summary = str(
+                event.get("error") or event.get("message") or "执行失败"
+            )
             message.content = event.get("final_answer") or message.content
         if status == "completed":
             message.content = event.get("final_answer") or message.content
@@ -252,7 +258,11 @@ class DbEventPublisher:
         status: MessageStatus,
         event: dict[str, Any],
     ) -> None:
-        mapped_status = status if status in {"queued", "running", "completed", "failed", "cancelled"} else "running"
+        mapped_status = (
+            status
+            if status in {"queued", "running", "completed", "failed", "cancelled"}
+            else "running"
+        )
         now = datetime.now(UTC)
         job.status = mapped_status
         if mapped_status == "running" and job.started_at is None:

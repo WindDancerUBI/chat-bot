@@ -51,6 +51,10 @@ class RedisClient:
             raise RuntimeError("Redis数据库未初始化")
         return self._client
 
+    @property
+    def is_initialized(self) -> bool:
+        return self._client is not None
+
 
 @lru_cache
 def get_redis() -> RedisClient:

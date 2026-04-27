@@ -229,7 +229,10 @@ async def test_message_service_returns_current_message_view(
         display_text="已完成",
         event_data={
             "type": "completed",
-            "preview_urls": ["https://preview.example.com", "https://preview-2.example.com"],
+            "preview_urls": [
+                "https://preview.example.com",
+                "https://preview-2.example.com",
+            ],
         },
         sequence=2,
     )
@@ -261,7 +264,9 @@ async def test_message_service_returns_current_message_view(
     assert messages.total == 2
     assert messages.items[0].attachments[0].file_name == "input.csv"
     assert messages.items[1].plan_steps[0].description == "启动 Web 预览"
-    assert [attachment.file_name for attachment in assistant_detail.attachments] == ["project.zip"]
+    assert [attachment.file_name for attachment in assistant_detail.attachments] == [
+        "project.zip"
+    ]
     assert assistant_detail.preview_urls == [
         "https://preview.example.com",
         "https://preview-2.example.com",
@@ -272,3 +277,59 @@ async def test_message_service_returns_current_message_view(
         select(AttachmentModel).where(AttachmentModel.id == snapshot_attachment.id)
     )
     assert snapshot is not None
+
+
+@pytest.mark.asyncio
+async def test_message_service_refreshes_session_preview_url(
+    db_session: AsyncSession,
+) -> None:
+    user = await _create_user(db_session)
+    session = SessionModel(user_id=user.id, title="预览刷新")
+    db_session.add(session)
+    await db_session.flush()
+
+    assistant_message = MessageModel(
+        session_id=session.id,
+        sequence=1,
+        role="assistant",
+        content="预览完成",
+        status="completed",
+    )
+    db_session.add(assistant_message)
+    await db_session.flush()
+
+    preview_event = MessageEventModel(
+        message_id=assistant_message.id,
+        event_type="preview_url",
+        source="tool",
+        message_status="running",
+        display_text="预览已启动",
+        event_data={
+            "type": "preview_url",
+            "url": "https://preview-old.example.com",
+        },
+        sequence=1,
+    )
+    db_session.add(preview_event)
+    await db_session.commit()
+
+    sandbox_manager = FakeSandboxManager()
+    sandbox_manager.refreshed_preview_url = "https://preview-new.example.com"
+    service = MessageService(db_session, sandbox_manager=sandbox_manager)
+
+    messages = await service.list_messages(session_id=session.id, user_id=user.id)
+    detail = await service.get_message_detail(
+        session_id=session.id,
+        message_id=assistant_message.id,
+        user_id=user.id,
+    )
+
+    assert sandbox_manager.preview_refresh_calls == [session.id, session.id]
+    assert messages.items[0].preview_urls == [
+        "https://preview-old.example.com",
+        "https://preview-new.example.com",
+    ]
+    assert detail.preview_urls == [
+        "https://preview-old.example.com",
+        "https://preview-new.example.com",
+    ]

@@ -337,7 +337,7 @@ class SandboxSessionManager:
 - `tool_result`
 - `preview_url`（仅浏览器/预览相关工具）
 
-事件统一写入 PostgreSQL `message_events`；SSE 订阅端按 `message_id + sequence` 从数据库增量读取，不依赖 Redis 或请求内内存队列。
+事件会先写入 Redis Stream，SSE 订阅端按 `message_id + sequence` 从 Stream 阻塞读取；当消息进入终态时，再批量归档到 PostgreSQL `message_events` 供历史回放。
 
 ---
 

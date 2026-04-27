@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import uuid
+from collections.abc import AsyncIterator
+from typing import Any, cast
 
 import pytest
 import pytest_asyncio
@@ -21,9 +23,15 @@ from app.model import (
     UserModel,
     WorkflowJobModel,
 )
+from app.service.message_event_store import MessageEventStore
 from app.service.session_service import SessionService
 from test.load_env_file import _load_env_file
-from test.phase4_helpers import FakeSandboxManager, FakeStorage, FakeUploadService
+from test.phase4_helpers import (
+    FakeRedisStreamClient,
+    FakeSandboxManager,
+    FakeStorage,
+    FakeUploadService,
+)
 
 _load_env_file()
 get_settings.cache_clear()
@@ -43,7 +51,7 @@ async def db_engine():
 
 
 @pytest_asyncio.fixture
-async def db_session(db_engine) -> AsyncSession:
+async def db_session(db_engine) -> AsyncIterator[AsyncSession]:
     async with db_engine.connect() as connection:
         outer_transaction = await connection.begin()
         session_factory = async_sessionmaker(
@@ -79,7 +87,11 @@ async def _create_user_with_config(db_session: AsyncSession) -> UserModel:
                 "temperature": 0.2,
                 "max_tokens": 1024,
             },
-            agent_config={"max_iterations": 10, "max_retries": 3, "max_search_results": 5},
+            agent_config={
+                "max_iterations": 10,
+                "max_retries": 3,
+                "max_search_results": 5,
+            },
         )
     )
     await db_session.flush()
@@ -89,9 +101,22 @@ async def _create_user_with_config(db_session: AsyncSession) -> UserModel:
 def _make_service(db_session: AsyncSession) -> SessionService:
     return SessionService(
         db_session,
-        storage=FakeStorage(),
-        sandbox_manager=FakeSandboxManager(),
-        upload_service=FakeUploadService(),
+        storage=cast(Any, FakeStorage()),
+        sandbox_manager=cast(Any, FakeSandboxManager()),
+        upload_service=cast(Any, FakeUploadService()),
+    )
+
+
+def _make_stream_service(db_session: AsyncSession) -> SessionService:
+    return SessionService(
+        db_session,
+        storage=cast(Any, FakeStorage()),
+        sandbox_manager=cast(Any, FakeSandboxManager()),
+        upload_service=cast(Any, FakeUploadService()),
+        event_store=MessageEventStore(
+            db_session,
+            redis_client=cast(Any, FakeRedisStreamClient()),
+        ),
     )
 
 
@@ -135,12 +160,16 @@ async def test_create_message_job_creates_messages_job_and_queued_event(
     assert notifications == [True]
 
     messages = (
-        await db_session.execute(
-            select(MessageModel)
-            .where(MessageModel.session_id == session.id)
-            .order_by(MessageModel.sequence)
+        (
+            await db_session.execute(
+                select(MessageModel)
+                .where(MessageModel.session_id == session.id)
+                .order_by(MessageModel.sequence)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert [message.role for message in messages] == ["user", "assistant"]
     assert messages[1].reply_to_message_id == messages[0].id
     assert messages[1].status == "queued"
@@ -264,23 +293,131 @@ async def test_retry_message_clears_old_execution_state_and_requeues(
     assert refreshed_sandbox.preview_url is None
 
     step_count = await db_session.scalar(
-        select(func.count()).select_from(MessageStepModel).where(
-            MessageStepModel.message_id == assistant_message.id
-        )
+        select(func.count())
+        .select_from(MessageStepModel)
+        .where(MessageStepModel.message_id == assistant_message.id)
     )
     sandbox_attachment_count = await db_session.scalar(
-        select(func.count()).select_from(AttachmentModel).where(
+        select(func.count())
+        .select_from(AttachmentModel)
+        .where(
             AttachmentModel.message_id == assistant_message.id,
             AttachmentModel.source == "sandbox",
         )
     )
     events = (
-        await db_session.execute(
-            select(MessageEventModel)
-            .where(MessageEventModel.message_id == assistant_message.id)
-            .order_by(MessageEventModel.sequence)
+        (
+            await db_session.execute(
+                select(MessageEventModel)
+                .where(MessageEventModel.message_id == assistant_message.id)
+                .order_by(MessageEventModel.sequence)
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     assert step_count == 0
     assert sandbox_attachment_count == 0
     assert [(item.sequence, item.event_type) for item in events] == [(1, "queued")]
+
+
+@pytest.mark.asyncio
+async def test_running_events_stay_in_stream_until_terminal_flush(
+    db_session: AsyncSession,
+) -> None:
+    user = await _create_user_with_config(db_session)
+    session = SessionModel(user_id=user.id, title="stream events")
+    db_session.add(session)
+    await db_session.commit()
+
+    service = _make_stream_service(db_session)
+    accepted = await service.create_message_job(
+        session_id=session.id,
+        user_id=user.id,
+        message="请实时执行",
+    )
+
+    queued_rows = (
+        (
+            await db_session.execute(
+                select(MessageEventModel)
+                .where(MessageEventModel.message_id == accepted.assistant_message_id)
+                .order_by(MessageEventModel.sequence)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert queued_rows == []
+
+    queued_history = await service.list_events(
+        session_id=session.id,
+        message_id=accepted.assistant_message_id,
+        user_id=user.id,
+    )
+    assert [event.event_type for event in queued_history.events] == ["queued"]
+
+    await service.publish_event(
+        session_id=session.id,
+        message_id=accepted.assistant_message_id,
+        job_id=accepted.job_id,
+        event={"type": "completed", "final_answer": "done"},
+        status="completed",
+        source="assistant",
+        display_text="done",
+    )
+
+    persisted_rows = (
+        (
+            await db_session.execute(
+                select(MessageEventModel)
+                .where(MessageEventModel.message_id == accepted.assistant_message_id)
+                .order_by(MessageEventModel.sequence)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [(row.sequence, row.event_type) for row in persisted_rows] == [
+        (1, "queued"),
+        (2, "completed"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_events_ends_immediately_for_terminal_message_without_new_events(
+    db_session: AsyncSession,
+) -> None:
+    user = await _create_user_with_config(db_session)
+    session = SessionModel(user_id=user.id, title="terminal stream")
+    db_session.add(session)
+    await db_session.flush()
+    user_message = MessageModel(
+        session_id=session.id,
+        sequence=1,
+        role="user",
+        content="你好",
+        status="created",
+    )
+    assistant_message = MessageModel(
+        session_id=session.id,
+        sequence=2,
+        role="assistant",
+        content="已完成",
+        status="completed",
+        reply_to_message_id=user_message.id,
+    )
+    db_session.add_all([user_message, assistant_message])
+    await db_session.commit()
+
+    service = _make_stream_service(db_session)
+    streamed_events: list[dict[str, Any]] = []
+    async for event in service.stream_events(
+        session_id=session.id,
+        message_id=assistant_message.id,
+        user_id=user.id,
+        after_sequence=0,
+    ):
+        streamed_events.append(event)
+
+    assert streamed_events == []

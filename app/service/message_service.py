@@ -1,36 +1,46 @@
 from __future__ import annotations
 
 import uuid
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 from fastapi import Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.lib.handler.exception import ForbiddenError, NotFoundError
+from app.lib.storage.object import get_storage_client
 from app.lib.storage.postgres import get_db_session
 from app.model import (
     AttachmentModel,
-    MessageEventModel,
     MessageModel,
     MessageStepModel,
     SessionModel,
 )
+from app.sandbox.snapshot import SandboxSessionManager
 from app.schema.attachment_schema import AttachmentSchema
+from app.schema.session_schema import MessageStatus
 from app.schema.session_schema import (
     MessageDetailSchema,
-    MessageEventSchema,
     MessageEventsResponseSchema,
     MessageListResponseSchema,
     PlanStepSchema,
 )
+from app.service.message_event_store import MessageEventStore, build_message_event_store
 
 
 class MessageService:
     """会话消息读取服务，返回当前有效执行视图。"""
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(
+        self,
+        db: AsyncSession,
+        *,
+        event_store: MessageEventStore | None = None,
+        sandbox_manager: SandboxSessionManager | None = None,
+    ) -> None:
         self._db = db
+        self._event_store = event_store or build_message_event_store(db)
+        self._sandbox_manager = sandbox_manager
 
     async def list_messages(
         self,
@@ -39,18 +49,28 @@ class MessageService:
         user_id: uuid.UUID,
     ) -> MessageListResponseSchema:
         await self._require_session_access(session_id=session_id, user_id=user_id)
+        session_preview_url = await self._refresh_session_preview_url(session_id)
         messages = (
-            await self._db.execute(
-                select(MessageModel)
-                .where(MessageModel.session_id == session_id)
-                .order_by(MessageModel.sequence)
+            (
+                await self._db.execute(
+                    select(MessageModel)
+                    .where(MessageModel.session_id == session_id)
+                    .order_by(MessageModel.sequence)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
         message_ids = [message.id for message in messages]
         steps_by_message = await self._load_steps(message_ids)
         attachments_by_message = await self._load_attachments(message_ids)
         preview_urls_by_message = await self._load_preview_urls(message_ids)
+        self._attach_latest_session_preview_url(
+            messages,
+            preview_urls_by_message,
+            session_preview_url,
+        )
 
         items = [
             self._build_message_detail(
@@ -71,12 +91,28 @@ class MessageService:
         user_id: uuid.UUID,
     ) -> MessageDetailSchema:
         await self._require_session_access(session_id=session_id, user_id=user_id)
-        message = await self._require_message(session_id=session_id, message_id=message_id)
+        message = await self._require_message(
+            session_id=session_id, message_id=message_id
+        )
+        session_preview_url = await self._refresh_session_preview_url(session_id)
+        preview_urls = (await self._load_preview_urls([message.id])).get(message.id, [])
+        if (
+            session_preview_url
+            and message.role == "assistant"
+            and await self._is_latest_assistant_message(
+                session_id=session_id,
+                message_id=message.id,
+            )
+            and session_preview_url not in preview_urls
+        ):
+            preview_urls.append(session_preview_url)
         return self._build_message_detail(
             message,
             steps=(await self._load_steps([message.id])).get(message.id, []),
-            attachments=(await self._load_attachments([message.id])).get(message.id, []),
-            preview_urls=(await self._load_preview_urls([message.id])).get(message.id, []),
+            attachments=(await self._load_attachments([message.id])).get(
+                message.id, []
+            ),
+            preview_urls=preview_urls,
         )
 
     async def list_message_events(
@@ -88,16 +124,12 @@ class MessageService:
     ) -> MessageEventsResponseSchema:
         await self._require_session_access(session_id=session_id, user_id=user_id)
         await self._require_message(session_id=session_id, message_id=message_id)
-        events = (
-            await self._db.execute(
-                select(MessageEventModel)
-                .where(MessageEventModel.message_id == message_id)
-                .order_by(MessageEventModel.sequence)
-            )
-        ).scalars().all()
+        batch = await self._event_store.list_events(
+            message_id=message_id, after_sequence=0
+        )
         return MessageEventsResponseSchema(
             message_id=message_id,
-            events=[self._serialize_event(event) for event in events],
+            events=[self._event_store.to_schema(event) for event in batch.events],
         )
 
     async def _require_session_access(
@@ -139,12 +171,16 @@ class MessageService:
             return {}
 
         steps = (
-            await self._db.execute(
-                select(MessageStepModel)
-                .where(MessageStepModel.message_id.in_(message_ids))
-                .order_by(MessageStepModel.message_id, MessageStepModel.step_index)
+            (
+                await self._db.execute(
+                    select(MessageStepModel)
+                    .where(MessageStepModel.message_id.in_(message_ids))
+                    .order_by(MessageStepModel.message_id, MessageStepModel.step_index)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
         grouped: dict[uuid.UUID, list[PlanStepSchema]] = {}
         for step in steps:
@@ -167,12 +203,16 @@ class MessageService:
             return {}
 
         attachments = (
-            await self._db.execute(
-                select(AttachmentModel)
-                .where(AttachmentModel.message_id.in_(message_ids))
-                .order_by(AttachmentModel.message_id, AttachmentModel.created_at)
+            (
+                await self._db.execute(
+                    select(AttachmentModel)
+                    .where(AttachmentModel.message_id.in_(message_ids))
+                    .order_by(AttachmentModel.message_id, AttachmentModel.created_at)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
         grouped: dict[uuid.UUID, list[AttachmentSchema]] = {}
         for attachment in attachments:
@@ -190,27 +230,23 @@ class MessageService:
         if not message_ids:
             return {}
 
-        events = (
-            await self._db.execute(
-                select(MessageEventModel)
-                .where(MessageEventModel.message_id.in_(message_ids))
-                .order_by(MessageEventModel.message_id, MessageEventModel.sequence)
-            )
-        ).scalars().all()
-
         grouped: dict[uuid.UUID, list[str]] = {}
         seen: dict[uuid.UUID, set[str]] = {}
-        for event in events:
-            urls = self._extract_preview_urls(event.event_data)
-            if not urls:
-                continue
-            message_urls = grouped.setdefault(event.message_id, [])
-            message_seen = seen.setdefault(event.message_id, set())
-            for url in urls:
-                if url in message_seen:
+        for message_id in message_ids:
+            batch = await self._event_store.list_events(
+                message_id=message_id, after_sequence=0
+            )
+            for event in batch.events:
+                urls = self._extract_preview_urls(event.event_data)
+                if not urls:
                     continue
-                message_seen.add(url)
-                message_urls.append(url)
+                message_urls = grouped.setdefault(message_id, [])
+                message_seen = seen.setdefault(message_id, set())
+                for url in urls:
+                    if url in message_seen:
+                        continue
+                    message_seen.add(url)
+                    message_urls.append(url)
         return grouped
 
     @staticmethod
@@ -226,7 +262,7 @@ class MessageService:
             session_id=message.session_id,
             role=message.role,
             content=message.content,
-            status=message.status,
+            status=cast(MessageStatus, message.status),
             plan_steps=steps,
             attachments=attachments,
             preview_urls=preview_urls,
@@ -257,32 +293,54 @@ class MessageService:
 
         return [url for url in urls if url.startswith(("http://", "https://"))]
 
-    @staticmethod
-    def _serialize_event(event: MessageEventModel) -> MessageEventSchema:
-        event_data = dict(event.event_data)
-        event_type = event.event_type
-        event_data.setdefault("type", event_type)
-        event_data.setdefault("sequence", event.sequence)
-        event_data.setdefault("status", event.message_status)
-        event_data.setdefault("timestamp", event.created_at.isoformat())
+    async def _refresh_session_preview_url(
+        self,
+        session_id: uuid.UUID,
+    ) -> str | None:
+        if self._sandbox_manager is None:
+            return None
+        return await self._sandbox_manager.refresh_preview_url(session_id)
 
-        return MessageEventSchema(
-            id=event.id,
-            message_id=event.message_id,
-            step_id=event.step_id,
-            sequence=event.sequence,
-            type=str(event_data.get("type") or event_type),
-            event_type=event_type,
-            source=event.source,
-            status=event.message_status,
-            message_status=event.message_status,
-            display_text=event.display_text,
-            event_data=event_data,
-            created_at=event.created_at,
+    @staticmethod
+    def _attach_latest_session_preview_url(
+        messages: list[MessageModel],
+        preview_urls_by_message: dict[uuid.UUID, list[str]],
+        session_preview_url: str | None,
+    ) -> None:
+        if not session_preview_url:
+            return
+        latest_assistant = next(
+            (message for message in reversed(messages) if message.role == "assistant"),
+            None,
         )
+        if latest_assistant is None:
+            return
+        preview_urls = preview_urls_by_message.setdefault(latest_assistant.id, [])
+        if session_preview_url not in preview_urls:
+            preview_urls.append(session_preview_url)
+
+    async def _is_latest_assistant_message(
+        self,
+        *,
+        session_id: uuid.UUID,
+        message_id: uuid.UUID,
+    ) -> bool:
+        latest_assistant_id = await self._db.scalar(
+            select(MessageModel.id)
+            .where(
+                MessageModel.session_id == session_id,
+                MessageModel.role == "assistant",
+            )
+            .order_by(MessageModel.sequence.desc())
+            .limit(1)
+        )
+        return latest_assistant_id == message_id
 
 
 def get_message_service(
     db: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> MessageService:
-    return MessageService(db)
+    return MessageService(
+        db,
+        sandbox_manager=SandboxSessionManager(db=db, storage=get_storage_client()),
+    )

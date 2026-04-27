@@ -10,7 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.event_publisher import DbEventPublisher
 from app.agent.state import MessageStatus
-from app.lib.handler.exception import BadRequestError, ConflictError, ForbiddenError, NotFoundError
+from app.lib.handler.exception import (
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+)
 from app.lib.storage.object import get_storage_client
 from app.lib.storage.object.base import ObjectStorage
 from app.lib.storage.postgres import get_db_session
@@ -27,13 +32,13 @@ from app.model import (
 from app.sandbox.snapshot import SandboxSessionManager
 from app.schema.session_schema import (
     CancelMessageResponseSchema,
-    MessageEventSchema,
     MessageEventsResponseSchema,
     RetryMessageAcceptedSchema,
     SendMessageAcceptedSchema,
     SessionListResponseSchema,
     SessionSchema,
 )
+from app.service.message_event_store import MessageEventStore, build_message_event_store
 from app.service.upload_service import UploadService
 from app.worker.workflow_worker import notify_workflow_jobs
 
@@ -56,23 +61,33 @@ class SessionService:
         storage: ObjectStorage,
         sandbox_manager: SandboxSessionManager,
         upload_service: UploadService,
+        event_store: MessageEventStore | None = None,
     ) -> None:
         self._db = db
         self.storage = storage
         self.sandbox_manager = sandbox_manager
         self.upload_service = upload_service
+        self._event_store = event_store or build_message_event_store(db)
 
     async def list_sessions(self, user_id: uuid.UUID) -> SessionListResponseSchema:
         sessions = (
-            await self._db.execute(
-                select(SessionModel)
-                .where(SessionModel.user_id == user_id)
-                .order_by(
-                    desc(func.coalesce(SessionModel.last_message_at, SessionModel.updated_at)),
-                    desc(SessionModel.created_at),
+            (
+                await self._db.execute(
+                    select(SessionModel)
+                    .where(SessionModel.user_id == user_id)
+                    .order_by(
+                        desc(
+                            func.coalesce(
+                                SessionModel.last_message_at, SessionModel.updated_at
+                            )
+                        ),
+                        desc(SessionModel.created_at),
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
         items = [await self._build_session_schema(session) for session in sessions]
         return SessionListResponseSchema(items=items, total=len(items))
@@ -83,7 +98,9 @@ class SessionService:
         session_id: uuid.UUID,
         user_id: uuid.UUID,
     ) -> SessionSchema:
-        session = await self._require_session_access(session_id=session_id, user_id=user_id)
+        session = await self._require_session_access(
+            session_id=session_id, user_id=user_id
+        )
         return await self._build_session_schema(session)
 
     async def create_session(
@@ -109,7 +126,9 @@ class SessionService:
         session_id: uuid.UUID,
         user_id: uuid.UUID,
     ) -> None:
-        session = await self._require_session_access(session_id=session_id, user_id=user_id)
+        session = await self._require_session_access(
+            session_id=session_id, user_id=user_id
+        )
         await self._db.delete(session)
         await self._db.commit()
 
@@ -326,16 +345,12 @@ class SessionService:
             message_id=message_id,
             user_id=user_id,
         )
-        rows = (
-            await self._db.execute(
-                select(MessageEventModel)
-                .where(MessageEventModel.message_id == message_id)
-                .order_by(MessageEventModel.sequence)
-            )
-        ).scalars().all()
+        batch = await self._event_store.list_events(
+            message_id=message_id, after_sequence=0
+        )
         return MessageEventsResponseSchema(
             message_id=message_id,
-            events=[self._serialize_event(row) for row in rows],
+            events=[self._event_store.to_schema(row) for row in batch.events],
         )
 
     async def list_events_since(
@@ -351,17 +366,98 @@ class SessionService:
             message_id=message_id,
             user_id=user_id,
         )
-        rows = (
-            await self._db.execute(
-                select(MessageEventModel)
-                .where(
-                    MessageEventModel.message_id == message_id,
-                    MessageEventModel.sequence > after_sequence,
+        batch = await self._event_store.list_events(
+            message_id=message_id,
+            after_sequence=after_sequence,
+        )
+        return [
+            self._event_store.to_schema(row).model_dump(mode="json")
+            for row in batch.events
+        ]
+
+    async def stream_events(
+        self,
+        *,
+        session_id: uuid.UUID,
+        message_id: uuid.UUID,
+        user_id: uuid.UUID,
+        after_sequence: int = 0,
+    ):
+        await self._require_message_access(
+            session_id=session_id,
+            message_id=message_id,
+            user_id=user_id,
+        )
+
+        last_sequence = after_sequence
+        initial_batch = await self._event_store.list_events(
+            message_id=message_id,
+            after_sequence=after_sequence,
+        )
+        last_stream_id = initial_batch.last_stream_id
+
+        for event in initial_batch.events:
+            last_sequence = event.sequence
+            yield self._event_store.to_schema(event).model_dump(mode="json")
+
+        if (
+            initial_batch.events
+            and initial_batch.events[-1].message_status in _TERMINAL_MESSAGE_STATUSES
+        ):
+            return
+        if not initial_batch.events and await self.is_message_terminal(
+            session_id=session_id,
+            message_id=message_id,
+            user_id=user_id,
+        ):
+            return
+
+        if not self._event_store.supports_live_stream:
+            while True:
+                rows = await self.list_events_since(
+                    session_id=session_id,
+                    message_id=message_id,
+                    user_id=user_id,
+                    after_sequence=last_sequence,
                 )
-                .order_by(MessageEventModel.sequence)
+                for row in rows:
+                    last_sequence = int(row["sequence"])
+                    yield row
+
+                if not rows and await self.is_message_terminal(
+                    session_id=session_id,
+                    message_id=message_id,
+                    user_id=user_id,
+                ):
+                    break
+                yield {"__keepalive__": True}
+            return
+
+        while True:
+            live_batch = await self._event_store.wait_for_stream_events(
+                message_id=message_id,
+                last_stream_id=last_stream_id,
             )
-        ).scalars().all()
-        return [self._serialize_event(row).model_dump(mode="json") for row in rows]
+            last_stream_id = live_batch.last_stream_id
+
+            if not live_batch.events:
+                if await self.is_message_terminal(
+                    session_id=session_id,
+                    message_id=message_id,
+                    user_id=user_id,
+                ):
+                    break
+                yield {"__keepalive__": True}
+                continue
+
+            for event in live_batch.events:
+                if event.sequence <= last_sequence:
+                    continue
+                last_sequence = event.sequence
+                yield self._event_store.to_schema(event).model_dump(mode="json")
+
+            if live_batch.events[-1].message_status in _TERMINAL_MESSAGE_STATUSES:
+                break
 
     async def is_message_terminal(
         self,
@@ -383,7 +479,9 @@ class SessionService:
         user_id: uuid.UUID,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         config = await self._require_llm_config(user_id)
-        return config.llm_config or {}, config.agent_config or dict(_DEFAULT_AGENT_CONFIG)
+        return config.llm_config or {}, config.agent_config or dict(
+            _DEFAULT_AGENT_CONFIG
+        )
 
     async def _require_llm_config(self, user_id: uuid.UUID) -> ConfigModel:
         config = await self._db.scalar(
@@ -516,12 +614,18 @@ class SessionService:
 
         unique_ids = list(dict.fromkeys(attachment_ids))
         rows = (
-            await self._db.execute(
-                select(AttachmentModel).where(AttachmentModel.id.in_(unique_ids))
+            (
+                await self._db.execute(
+                    select(AttachmentModel).where(AttachmentModel.id.in_(unique_ids))
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         by_id = {row.id: row for row in rows}
-        missing_ids = [attachment_id for attachment_id in unique_ids if attachment_id not in by_id]
+        missing_ids = [
+            attachment_id for attachment_id in unique_ids if attachment_id not in by_id
+        ]
         if missing_ids:
             raise NotFoundError("部分附件不存在")
 
@@ -537,7 +641,9 @@ class SessionService:
 
     async def _next_message_sequence(self, session_id: uuid.UUID) -> int:
         current = await self._db.scalar(
-            select(func.max(MessageModel.sequence)).where(MessageModel.session_id == session_id)
+            select(func.max(MessageModel.sequence)).where(
+                MessageModel.session_id == session_id
+            )
         )
         return int(current or 0) + 1
 
@@ -573,10 +679,13 @@ class SessionService:
                 AttachmentModel.source == "sandbox",
             )
         )
+        await self._event_store.clear(message_id=message_id)
 
     async def _clear_preview_state(self, session_id: uuid.UUID) -> None:
         sandbox_session = await self._db.scalar(
-            select(SandboxSessionModel).where(SandboxSessionModel.session_id == session_id)
+            select(SandboxSessionModel).where(
+                SandboxSessionModel.session_id == session_id
+            )
         )
         if sandbox_session is None:
             return
@@ -595,30 +704,7 @@ class SessionService:
             session_id=session_id,
             message_id=message_id,
             job_id=job_id,
-        )
-
-    @staticmethod
-    def _serialize_event(event: MessageEventModel) -> MessageEventSchema:
-        event_data = dict(event.event_data)
-        event_type = event.event_type
-        event_data.setdefault("type", event_type)
-        event_data.setdefault("sequence", event.sequence)
-        event_data.setdefault("status", event.message_status)
-        event_data.setdefault("timestamp", event.created_at.isoformat())
-
-        return MessageEventSchema(
-            id=event.id,
-            message_id=event.message_id,
-            step_id=event.step_id,
-            sequence=event.sequence,
-            type=str(event_data.get("type") or event_type),
-            event_type=event_type,
-            source=event.source,
-            status=event.message_status,
-            message_status=event.message_status,
-            display_text=event.display_text,
-            event_data=event_data,
-            created_at=event.created_at,
+            event_store=self._event_store,
         )
 
     @staticmethod

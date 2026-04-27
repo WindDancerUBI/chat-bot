@@ -95,10 +95,10 @@ async def test_common_helpers_resolve_attachment_and_emit_events() -> None:
 @pytest.mark.asyncio
 async def test_browser_tools_search_and_preview(monkeypatch) -> None:
     html = (
-        '<html><title>Demo</title><body>'
+        "<html><title>Demo</title><body>"
         '<li class="b_algo"><h2 class=""><a target="_blank" href="https://a.example.com">React App</a></h2>'
         '<div class="b_caption"><p>Build modern user interfaces.</p></div></li>'
-        '<p>Hello world</p></body></html>'
+        "<p>Hello world</p></body></html>"
     )
     monkeypatch.setattr(
         browser_tools_module.httpx,
@@ -113,7 +113,9 @@ async def test_browser_tools_search_and_preview(monkeypatch) -> None:
         sandbox_manager=sandbox_manager,
         preview_urls=[],
     )
-    search_web, browse_web, start_preview_server = browser_tools_module.build_browser_tools(context)
+    search_web, browse_web, start_preview_server = (
+        browser_tools_module.build_browser_tools(context)
+    )
 
     search_result = await search_web.ainvoke({"query": "react", "max_results": 1})
     browse_result = await browse_web.ainvoke({"url": "https://example.com"})
@@ -126,17 +128,19 @@ async def test_browser_tools_search_and_preview(monkeypatch) -> None:
     assert browse_result["title"] == "Demo"
     assert preview_result["url"] == "https://preview.example.com"
     assert context.preview_urls == ["https://preview.example.com"]
-    assert sandbox_manager.preview_registrations[0]["url"] == "https://preview.example.com"
+    assert (
+        sandbox_manager.preview_registrations[0]["url"] == "https://preview.example.com"
+    )
     assert any(event["event"]["type"] == "preview_url" for event in publisher.events)
 
 
 @pytest.mark.asyncio
 async def test_browser_tools_search_falls_back_to_loose_bing_parse(monkeypatch) -> None:
     html = (
-        '<html><body>'
+        "<html><body>"
         '<section><h2><a href="https://fallback.example.com">Fallback Result</a></h2>'
-        '<p>Fallback snippet from a looser Bing layout.</p></section>'
-        '</body></html>'
+        "<p>Fallback snippet from a looser Bing layout.</p></section>"
+        "</body></html>"
     )
     monkeypatch.setattr(
         browser_tools_module.httpx,
@@ -165,7 +169,11 @@ async def test_browser_tools_search_falls_back_to_loose_bing_parse(monkeypatch) 
 @pytest.mark.asyncio
 async def test_shell_and_code_tools_proxy_to_sandbox() -> None:
     sandbox = FakeSandbox()
-    sandbox.run_shell_results["echo ok"] = {"stdout": "ok", "stderr": "", "exit_code": 0}
+    sandbox.run_shell_results["echo ok"] = {
+        "stdout": "ok",
+        "stderr": "",
+        "exit_code": 0,
+    }
     publisher = FakeEventPublisher()
     context = _make_tool_context(
         event_publisher=publisher,
@@ -196,9 +204,13 @@ async def test_shell_and_code_tools_proxy_to_sandbox() -> None:
 
     shell_result = await run_shell.ainvoke({"command": "echo ok"})
     uv_result = await ensure_uv.ainvoke({})
-    node_install_result = await install_node_packages.ainvoke({"package_manager": "pnpm", "cwd": "/home/user/app"})
+    node_install_result = await install_node_packages.ainvoke(
+        {"package_manager": "pnpm", "cwd": "/home/user/app"}
+    )
     python_result = await run_python.ainvoke({"code": "print('ok')"})
-    node_result = await run_nodejs.ainvoke({"code": "console.log('ok')", "cwd": "/home/user/app"})
+    node_result = await run_nodejs.ainvoke(
+        {"code": "console.log('ok')", "cwd": "/home/user/app"}
+    )
 
     assert shell_result["stdout"] == "ok"
     assert uv_result["exit_code"] == 0
@@ -230,13 +242,25 @@ async def test_file_tools_read_write_and_list() -> None:
     )
     write_file, read_file, list_files = file_tools_module.build_file_tools(context)
 
-    write_result = await write_file.ainvoke({"path": "src/index.ts", "content": "hello"})
+    write_result = await write_file.ainvoke(
+        {"path": "src/index.ts", "content": "hello"}
+    )
     read_result = await read_file.ainvoke({"path": "src/index.ts"})
     list_result = await list_files.ainvoke({"directory": "/home/user/src"})
 
     assert write_result["path"] == "/home/user/src/index.ts"
     assert read_result["content"] == "hello"
-    assert list_result == [{"name": "index.ts", "path": "/home/user/src/index.ts", "type": "file"}]
+    assert list_result == {
+        "directory": "/home/user/src",
+        "count": 1,
+        "entries": [
+            {
+                "name": "index.ts",
+                "path": "/home/user/src/index.ts",
+                "entry_type": "file",
+            }
+        ],
+    }
     assert [event["event"]["type"] for event in publisher.events[:3]] == [
         "tool_called",
         "file_created",
@@ -285,7 +309,9 @@ async def test_attachment_tools_cover_read_download_and_upload() -> None:
     upload_sandbox_archive = tools[3]
 
     read_result = await read_attachment.ainvoke({"identifier": attachment["id"]})
-    download_result = await download_attachment.ainvoke({"identifier": attachment["file_name"]})
+    download_result = await download_attachment.ainvoke(
+        {"identifier": attachment["file_name"]}
+    )
     upload_file_result = await upload_sandbox_file.ainvoke({"path": "dist/app.js"})
     upload_archive_result = await upload_sandbox_archive.ainvoke({})
 

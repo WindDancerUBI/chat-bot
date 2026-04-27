@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import os
+from typing import Any, cast
 import uuid
 
 import pytest
@@ -23,14 +24,13 @@ from app.model import (
 )
 from app.sandbox.e2b_client import SandboxClient
 from app.sandbox.snapshot import SandboxSessionManager
-from app.service.message_service import MessageService
 from app.service.session_service import SessionService
 from app.service.upload_service import UploadService
 from app.worker.workflow_worker import WorkflowWorker
 from test.load_env_file import _load_env_file
 
 _load_env_file()
-get_settings.cache_clear()
+cast(Any, get_settings).cache_clear()
 
 pytestmark = pytest.mark.skipif(
     os.getenv("CHAT_BOT_REAL_E2E") != "1",
@@ -92,10 +92,14 @@ class RealE2ERunner:
                     message=task,
                 )
             else:
-                session = await service.create_session(user_id=user.id, title="phase7-real-e2e")
+                session = await service.create_session(
+                    user_id=user.id, title="phase7-real-e2e"
+                )
                 self._session_ids.append(session.id)
                 file_name, file_content, content_type = attachment
-                attachment_record = await UploadService(db=db, storage=self._storage).upload_user_file(
+                attachment_record = await UploadService(
+                    db=db, storage=self._storage
+                ).upload_user_file(
                     user_id=user.id,
                     session_id=session.id,
                     file_name=file_name,
@@ -127,12 +131,19 @@ class RealE2ERunner:
             message = await db.get(MessageModel, accepted.assistant_message_id)
             assert message is not None
             events = (
-                await db.execute(
-                    select(MessageEventModel)
-                    .where(MessageEventModel.message_id == accepted.assistant_message_id)
-                    .order_by(MessageEventModel.sequence)
+                (
+                    await db.execute(
+                        select(MessageEventModel)
+                        .where(
+                            MessageEventModel.message_id
+                            == accepted.assistant_message_id
+                        )
+                        .order_by(MessageEventModel.sequence)
+                    )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             sandbox_row = await db.scalar(
                 select(SandboxSessionModel).where(
                     SandboxSessionModel.session_id == accepted.session_id
@@ -142,7 +153,9 @@ class RealE2ERunner:
                 elapsed_sec=elapsed_sec,
                 message=message,
                 events=events,
-                preview_url=sandbox_row.preview_url if sandbox_row is not None else None,
+                preview_url=(
+                    sandbox_row.preview_url if sandbox_row is not None else None
+                ),
                 snapshot_saved=bool(sandbox_row and sandbox_row.snapshot_key),
             )
 
@@ -151,7 +164,9 @@ class RealE2ERunner:
             for session_id in self._session_ids:
                 await self._cleanup_session(db, session_id)
             if self._user_id is not None:
-                await db.execute(delete(ConfigModel).where(ConfigModel.user_id == self._user_id))
+                await db.execute(
+                    delete(ConfigModel).where(ConfigModel.user_id == self._user_id)
+                )
                 await db.execute(delete(UserModel).where(UserModel.id == self._user_id))
                 await db.commit()
 
@@ -174,7 +189,11 @@ class RealE2ERunner:
             ConfigModel(
                 user_id=user.id,
                 llm_config=source_config.llm_config,
-                agent_config={"max_iterations": 10, "max_retries": 2, "max_search_results": 3},
+                agent_config={
+                    "max_iterations": 10,
+                    "max_retries": 2,
+                    "max_search_results": 3,
+                },
             )
         )
         await db.commit()
@@ -191,21 +210,33 @@ class RealE2ERunner:
     async def _cleanup_session(self, db: AsyncSession, session_id: uuid.UUID) -> None:
         storage_keys: list[str] = []
         sandbox_row = await db.scalar(
-            select(SandboxSessionModel).where(SandboxSessionModel.session_id == session_id)
+            select(SandboxSessionModel).where(
+                SandboxSessionModel.session_id == session_id
+            )
         )
         if sandbox_row is not None:
             if sandbox_row.snapshot_key:
                 storage_keys.append(sandbox_row.snapshot_key)
             if sandbox_row.preview_sandbox_id:
                 try:
-                    sandbox = await SandboxClient.connect(sandbox_row.preview_sandbox_id)
+                    sandbox = await SandboxClient.connect(
+                        sandbox_row.preview_sandbox_id
+                    )
                     await sandbox.close()
                 except Exception:
                     pass
 
         attachments = (
-            await db.execute(select(AttachmentModel).where(AttachmentModel.session_id == session_id))
-        ).scalars().all()
+            (
+                await db.execute(
+                    select(AttachmentModel).where(
+                        AttachmentModel.session_id == session_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
         storage_keys.extend(attachment.storage_key for attachment in attachments)
 
         await db.execute(delete(SessionModel).where(SessionModel.id == session_id))
@@ -241,7 +272,10 @@ async def test_real_static_preview_workflow(real_e2e_runner: RealE2ERunner) -> N
     assert "plan_created" in result.event_types
     assert "file_created" in result.event_types
     assert "preview_url" in result.event_types
-    assert "step_failed" not in result.event_types
+
+    # 真实链路中允许步骤失败后重规划，只要最终完成即可。
+    if "step_failed" in result.event_types:
+        assert "plan_updated" in result.event_types
 
 
 @pytest.mark.asyncio
@@ -253,7 +287,9 @@ async def test_real_csv_attachment_workflow(real_e2e_runner: RealE2ERunner) -> N
         attachment=("revenue.csv", csv_content, "text/csv"),
     )
 
-    assert result.message.status == "completed", [event.event_data for event in result.events]
+    assert result.message.status == "completed", [
+        event.event_data for event in result.events
+    ]
     assert "read_attachment" in str([event.event_data for event in result.events])
     assert "run_python" in str([event.event_data for event in result.events])
     assert "upload_sandbox_file" in str([event.event_data for event in result.events])

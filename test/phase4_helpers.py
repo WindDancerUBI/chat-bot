@@ -88,7 +88,12 @@ class FakeSandbox:
         self.files: dict[str, bytes] = {}
         self.preview_url = "https://preview.example.com"
         self.archive_bytes = b"snapshot-bytes"
-        self.python_result = {"stdout": ["python-ok"], "stderr": [], "error": None, "results": []}
+        self.python_result = {
+            "stdout": ["python-ok"],
+            "stderr": [],
+            "error": None,
+            "results": [],
+        }
         self.run_shell_results: dict[str, dict] = {}
 
     async def run_shell(
@@ -132,7 +137,11 @@ class FakeSandbox:
 
     async def get_runtime_versions(self, cwd: str | None = None):
         self.calls.append(("get_runtime_versions", {"cwd": cwd}))
-        return {"stdout": "v20.0.0\n10.0.0\nuv 1.0.0\nPython 3.12.0", "stderr": "", "exit_code": 0}
+        return {
+            "stdout": "v20.0.0\n10.0.0\nuv 1.0.0\nPython 3.12.0",
+            "stderr": "",
+            "exit_code": 0,
+        }
 
     async def run_python(self, code: str):
         self.calls.append(("run_python", {"code": code}))
@@ -159,7 +168,9 @@ class FakeSandbox:
                 )
         return entries
 
-    async def start_preview_server(self, *, port: int = 3000, command: str | None = None):
+    async def start_preview_server(
+        self, *, port: int = 3000, command: str | None = None
+    ):
         self.calls.append(("start_preview_server", {"port": port, "command": command}))
         return self.preview_url
 
@@ -173,6 +184,8 @@ class FakeSandboxManager:
         self.sandbox = sandbox or FakeSandbox()
         self.calls = 0
         self.preview_registrations: list[dict] = []
+        self.preview_refresh_calls: list[uuid.UUID] = []
+        self.refreshed_preview_url: str | None = None
 
     async def get_or_create_sandbox(self, _session_id):
         self.calls += 1
@@ -192,6 +205,10 @@ class FakeSandboxManager:
                 "url": url,
             }
         )
+
+    async def refresh_preview_url(self, session_id: uuid.UUID) -> str | None:
+        self.preview_refresh_calls.append(session_id)
+        return self.refreshed_preview_url
 
 
 class FakeUploadService:
@@ -238,6 +255,66 @@ class FakeUploadService:
             "https://storage.example.com/snapshot.tar.gz",
             "sandbox-snapshots/snapshot.tar.gz",
         )
+
+
+class FakeRedisStreamClient:
+    def __init__(self) -> None:
+        self._strings: dict[str, int] = {}
+        self._streams: dict[str, list[tuple[str, dict[str, str]]]] = {}
+
+    async def incr(self, key: str) -> int:
+        value = self._strings.get(key, 0) + 1
+        self._strings[key] = value
+        return value
+
+    async def xadd(self, key: str, fields: dict[str, str]) -> str:
+        stream = self._streams.setdefault(key, [])
+        stream_id = f"{len(stream) + 1}-0"
+        stream.append((stream_id, dict(fields)))
+        return stream_id
+
+    async def xrange(
+        self, key: str, min: str = "-", max: str = "+"
+    ) -> list[tuple[str, dict[str, str]]]:
+        del min, max
+        return list(self._streams.get(key, []))
+
+    async def xread(
+        self,
+        streams: dict[str, str],
+        block: int | None = None,
+    ) -> list[tuple[str, list[tuple[str, dict[str, str]]]]]:
+        del block
+        key, last_id = next(iter(streams.items()))
+        entries = self._streams.get(key, [])
+        if last_id == "$":
+            return []
+
+        threshold = self._stream_index(last_id)
+        matched = [
+            (entry_id, data)
+            for entry_id, data in entries
+            if self._stream_index(entry_id) > threshold
+        ]
+        if not matched:
+            return []
+        return [(key, matched)]
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        del key, seconds
+        return True
+
+    async def delete(self, *keys: str) -> int:
+        deleted = 0
+        for key in keys:
+            deleted += int(key in self._strings or key in self._streams)
+            self._strings.pop(key, None)
+            self._streams.pop(key, None)
+        return deleted
+
+    @staticmethod
+    def _stream_index(stream_id: str) -> int:
+        return int(stream_id.split("-", maxsplit=1)[0])
 
 
 def make_attachment(

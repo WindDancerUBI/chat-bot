@@ -480,26 +480,27 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
     ├── 5. 创建 user message + assistant 占位 message（status=queued）
     ├── 6. 创建 workflow_jobs 记录（status=queued）
     ├── 7. 更新 sessions.last_message_at，必要时生成默认标题
-    ├── 8. 写入初始 queued 事件到 message_events
+    ├── 8. 写入初始 queued 事件到 Redis Stream
     └── 9. 返回 session_id / user_message_id / assistant_message_id / job_id
 
   publish_event(message_id, event, status)  # 新增方法
     ├── 1. 计算当前 message 的下一个 sequence（同一 message 只允许一个活跃 worker）
-    ├── 2. INSERT INTO message_events (message_id, step_id, event_type, source, message_status, display_text, event_data, sequence)
+    ├── 2. XADD Redis Stream (message_id, step_id, event_type, source, message_status, display_text, event_data, sequence)
     ├── 3. 按事件类型同步更新 message_steps（plan_created / plan_updated / step_*）
     ├── 4. UPDATE messages.status / current_step_index / total_steps / updated_at
-    └── 5. 若为终态事件，更新 workflow_jobs.status / messages.finished_at / sessions.last_message_at
+    └── 5. 若为终态事件，批量 INSERT 当前消息事件到 message_events，并更新 workflow_jobs.status / messages.finished_at / sessions.last_message_at
 
   retry_message(message_id, user_id)  # 新增方法
     ├── 1. 校验该 message 属于当前用户，且 role=assistant，status ∈ failed / cancelled
     ├── 2. 查询当前 session 是否存在未完成 workflow_jobs（queued/running/retrying），存在则返回 HTTP 409
     ├── 3. DELETE FROM message_steps WHERE message_id = ?
     ├── 4. DELETE FROM message_events WHERE message_id = ?
-    ├── 5. DELETE FROM attachments WHERE message_id = ? AND source = 'sandbox'
-    ├── 6. 重置 messages.content / status / current_step_index / total_steps / error_summary / started_at / finished_at
-    ├── 7. 重置 workflow_jobs.status=queued，并清空 started_at / finished_at / error，必要时 attempt += 1
-    ├── 8. 如上轮失败执行暴露过临时 preview，清理对应 session 预览注册状态
-    └── 9. 重新写入 queued 事件，按第一次发送这条消息重新执行
+    ├── 5. DELETE Redis Stream WHERE message_id = ?
+    ├── 6. DELETE FROM attachments WHERE message_id = ? AND source = 'sandbox'
+    ├── 7. 重置 messages.content / status / current_step_index / total_steps / error_summary / started_at / finished_at
+    ├── 8. 重置 workflow_jobs.status=queued，并清空 started_at / finished_at / error，必要时 attempt += 1
+    ├── 9. 如上轮失败执行暴露过临时 preview，清理对应 session 预览注册状态
+    └── 10. 重新写入 queued 事件，按第一次发送这条消息重新执行
 
   retry_message() 额外约束
     ├── 1. 不创建新的 assistant message，继续复用原 message_id
@@ -514,7 +515,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 **注意事项**：
 
 - SessionService 不负责执行 LangGraph，只负责 session/message/job/event 的事务边界
-- `publish_event()` 是持久化事件的唯一写入口，禁止节点或工具绕过它直接写 `message_events`
+- `publish_event()` 是事件流与终态归档的唯一写入口，禁止节点或工具绕过它直接写 Redis Stream 或 `message_events`
 - `retry_message()` 是“逻辑重置”，不是“断点恢复”；因此不会保留上轮失败过程的任何 message 级残留
 
 #### 5.2 Workflow Worker
@@ -562,19 +563,15 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
   GET  /api/sessions/{id}/messages/{msg_id}/events/stream # SSE 增量订阅
   ```
 
-  核心实现：
+    核心实现：
 
   ```python
   async def event_generator(message_id, after_sequence):
-      last_sequence = after_sequence
-      while True:
-          events = await session_service.list_events_since(message_id, last_sequence)
-          for event in events:
-              last_sequence = event["sequence"]
-              yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-          if await session_service.is_message_terminal(message_id) and not events:
-              break
-          await asyncio.sleep(1)
+      async for event in session_service.stream_events(message_id, after_sequence):
+        if event.get("__keepalive__"):
+          yield ": keep-alive\n\n"
+          continue
+        yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
   return StreamingResponse(event_generator(), media_type="text/event-stream", ...)
   ```
@@ -633,7 +630,7 @@ e2b_preview_max_keepalive: int = 7200 # 预览沙箱最长保活2小时
 - [X] `app/service/message_service.py`
   - `list_messages(session_id, user_id)` → 含附件、预览URL等完整信息
   - `get_message_detail(session_id, message_id, user_id)` → 返回当前 message 的 plan_steps / attachments / 可用预览信息
-  - `list_message_events(session_id, message_id, user_id)` → 返回当前 message 最新一轮执行的持久化事件流
+  - `list_message_events(session_id, message_id, user_id)` → 返回当前 message 最新一轮执行的关键事件流（终态后来自 PostgreSQL，运行中自动补 Redis）
 
 **补充要求**：
 

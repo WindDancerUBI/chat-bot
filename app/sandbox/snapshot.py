@@ -97,6 +97,37 @@ class SandboxSessionManager:
             + timedelta(seconds=settings.e2b_preview_max_keepalive),
         )
 
+    async def refresh_preview_url(
+        self,
+        session_id: uuid.UUID,
+        *,
+        port: int = 3000,
+    ) -> str | None:
+        session = await self._get_session_record(session_id)
+        if session is None:
+            return None
+        if not session.preview_sandbox_id:
+            return session.preview_url
+
+        settings = get_settings()
+        try:
+            sandbox = await SandboxClient.connect(
+                session.preview_sandbox_id,
+                timeout=settings.e2b_preview_max_keepalive,
+            )
+            await sandbox.refresh_timeout(settings.e2b_preview_max_keepalive)
+            preview_url = sandbox.get_preview_url(port=port)
+        except Exception:
+            return session.preview_url
+
+        await self._touch_session(
+            session,
+            preview_url=preview_url,
+            preview_expires_at=datetime.now(UTC)
+            + timedelta(seconds=settings.e2b_preview_max_keepalive),
+        )
+        return preview_url
+
     async def list_sandbox_files(
         self,
         sandbox: SandboxClient,
@@ -127,7 +158,9 @@ class SandboxSessionManager:
             )
         )
 
-    async def _require_session_record(self, session_id: uuid.UUID) -> SandboxSessionModel:
+    async def _require_session_record(
+        self, session_id: uuid.UUID
+    ) -> SandboxSessionModel:
         session = await self._get_session_record(session_id)
         if session is None:
             raise ValueError(f"sandbox session not found: {session_id}")
@@ -167,11 +200,13 @@ class SandboxSessionManager:
         self,
         session: SandboxSessionModel,
         sandbox_id: str | None | object = ...,
+        preview_url: str | None | object = ...,
         preview_expires_at: datetime | None | object = ...,
     ) -> None:
         self._apply_patch(
             session,
             sandbox_id=sandbox_id,
+            preview_url=preview_url,
             preview_expires_at=preview_expires_at,
             last_active_at=datetime.now(UTC),
         )

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import uuid
 from typing import Annotated
@@ -221,26 +220,16 @@ async def stream_message_events(
     after_sequence: Annotated[int, Query(ge=0)] = 0,
 ) -> StreamingResponse:
     async def event_generator():
-        last_sequence = after_sequence
-        while True:
-            events = await session_service.list_events_since(
-                session_id=session_id,
-                message_id=message_id,
-                user_id=current_user.id,
-                after_sequence=last_sequence,
-            )
-            for event in events:
-                last_sequence = event["sequence"]
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-
-            if not events and await session_service.is_message_terminal(
-                session_id=session_id,
-                message_id=message_id,
-                user_id=current_user.id,
-            ):
-                break
-
-            await asyncio.sleep(1)
+        async for event in session_service.stream_events(
+            session_id=session_id,
+            message_id=message_id,
+            user_id=current_user.id,
+            after_sequence=after_sequence,
+        ):
+            if event.get("__keepalive__") is True:
+                yield ": keep-alive\n\n"
+                continue
+            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         event_generator(),

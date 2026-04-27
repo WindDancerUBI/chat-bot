@@ -18,7 +18,14 @@ from app.lib.config.settings import get_settings
 from app.lib.storage.object import get_storage_client
 from app.lib.storage.object.base import ObjectStorage
 from app.lib.storage.postgres import get_postgres
-from app.model import AttachmentModel, ConfigModel, MessageModel, SessionModel, WorkflowJobModel
+from app.lib.storage.redis import get_redis
+from app.model import (
+    AttachmentModel,
+    ConfigModel,
+    MessageModel,
+    SessionModel,
+    WorkflowJobModel,
+)
 from app.sandbox.snapshot import SandboxSessionManager
 from app.service.upload_service import UploadService
 
@@ -31,6 +38,7 @@ _DEFAULT_AGENT_CONFIG: dict[str, Any] = {
     "max_retries": 3,
     "max_search_results": 5,
 }
+_WORKFLOW_WAKEUP_CHANNEL = "workflow:jobs:wakeup"
 
 
 class WorkflowJobSignal:
@@ -62,6 +70,23 @@ _job_signal = WorkflowJobSignal()
 
 def notify_workflow_jobs() -> None:
     _job_signal.notify()
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    # 在跨进程场景下通过 Redis 发布唤醒信号，降低 DB 轮询频率。
+    loop.create_task(_publish_workflow_wakeup())
+
+
+async def _publish_workflow_wakeup() -> None:
+    redis_client = get_redis()
+    if not redis_client.is_initialized:
+        return
+    try:
+        await redis_client.client.publish(_WORKFLOW_WAKEUP_CHANNEL, "1")
+    except Exception:
+        logger.debug("publish workflow wakeup failed", exc_info=True)
 
 
 class WorkflowWorker:
@@ -72,27 +97,127 @@ class WorkflowWorker:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         storage: ObjectStorage | None = None,
+        concurrency: int = 1,
         idle_scan_interval: float = 0.0,
         recovery_scan_on_start: bool = True,
     ) -> None:
         self._session_factory = session_factory
         self._storage = storage or get_storage_client()
+        self._concurrency = max(1, concurrency)
         self._idle_scan_interval = idle_scan_interval
         self._recovery_scan_on_start = recovery_scan_on_start
+        self._running_tasks: set[asyncio.Task[None]] = set()
+        self._pubsub = None
+        self._redis = get_redis().client if get_redis().is_initialized else None
 
     async def run_forever(self) -> None:
         if self._recovery_scan_on_start:
-            await self.drain_ready_jobs()
+            await self._fill_worker_slots()
 
         while True:
             try:
-                await _job_signal.wait(timeout=self._idle_timeout())
-                await self.drain_ready_jobs()
+                await self._wait_for_wakeup(timeout=self._idle_timeout())
+                await self._fill_worker_slots()
             except asyncio.CancelledError:
+                await self._shutdown_running_tasks()
+                await self._close_pubsub()
                 raise
             except Exception:
                 logger.exception("workflow worker loop failed")
                 await asyncio.sleep(1)
+
+    async def _wait_for_wakeup(self, timeout: float | None) -> None:
+        if self._redis is None:
+            await _job_signal.wait(timeout=timeout)
+            return
+
+        local_wait = asyncio.create_task(_job_signal.wait(timeout=timeout))
+        redis_wait = asyncio.create_task(self._wait_for_redis_wakeup(timeout=timeout))
+        done, pending = await asyncio.wait(
+            {local_wait, redis_wait},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            try:
+                task.result()
+            except Exception:
+                logger.debug("workflow wakeup wait task failed", exc_info=True)
+
+    async def _wait_for_redis_wakeup(self, timeout: float | None) -> None:
+        pubsub = await self._ensure_pubsub()
+        message = await pubsub.get_message(
+            ignore_subscribe_messages=True,
+            timeout=timeout,
+        )
+        if message:
+            return
+
+    async def _ensure_pubsub(self):
+        if self._pubsub is not None:
+            return self._pubsub
+        if self._redis is None:
+            raise RuntimeError("redis client is not available for worker wakeup")
+        self._pubsub = self._redis.pubsub()
+        await self._pubsub.subscribe(_WORKFLOW_WAKEUP_CHANNEL)
+        return self._pubsub
+
+    async def _close_pubsub(self) -> None:
+        if self._pubsub is None:
+            return
+        try:
+            await self._pubsub.unsubscribe(_WORKFLOW_WAKEUP_CHANNEL)
+            await self._pubsub.aclose()
+        finally:
+            self._pubsub = None
+
+    async def _fill_worker_slots(self) -> int:
+        launched = 0
+        while len(self._running_tasks) < self._concurrency:
+            job_id = await self._claim_one_job()
+            if job_id is None:
+                break
+
+            task = asyncio.create_task(
+                self._run_claimed_job(job_id),
+                name=f"workflow-job-{job_id}",
+            )
+            self._running_tasks.add(task)
+            task.add_done_callback(self._on_job_task_done)
+            launched += 1
+        return launched
+
+    async def _claim_one_job(self) -> uuid.UUID | None:
+        async with self._session_factory() as db:
+            return await self._claim_next_job(db)
+
+    async def _run_claimed_job(self, job_id: uuid.UUID) -> None:
+        async with self._session_factory() as db:
+            await self._run_job(db, job_id)
+
+    def _on_job_task_done(self, task: asyncio.Task[None]) -> None:
+        self._running_tasks.discard(task)
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            logger.exception("workflow job task raised unexpected error")
+        finally:
+            # 某个任务结束后主动唤醒，尽快补齐并发槽位。
+            notify_workflow_jobs()
+
+    async def _shutdown_running_tasks(self) -> None:
+        if not self._running_tasks:
+            return
+        tasks = list(self._running_tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._running_tasks.clear()
 
     async def claim_and_run_once(self) -> bool:
         async with self._session_factory() as db:
@@ -179,7 +304,9 @@ class WorkflowWorker:
             )
             workflow = get_workflow()
             final_state = cast(dict[str, Any], await workflow.ainvoke(state))
-            await self._postprocess_success(db, final_state, session, message, publisher)
+            await self._postprocess_success(
+                db, final_state, session, message, publisher
+            )
         except Exception as exc:
             logger.exception("workflow job failed: %s", job_id)
             await publisher.fail(str(exc), source="system")
@@ -193,7 +320,9 @@ class WorkflowWorker:
         job: WorkflowJobModel,
         publisher: DbEventPublisher,
     ) -> AgentState:
-        config = await db.scalar(select(ConfigModel).where(ConfigModel.user_id == session.user_id))
+        config = await db.scalar(
+            select(ConfigModel).where(ConfigModel.user_id == session.user_id)
+        )
         if config is None or config.llm_config is None:
             raise RuntimeError("尚未配置 LLM，请先完成模型配置")
 
@@ -201,7 +330,9 @@ class WorkflowWorker:
         agent_config = config.agent_config or dict(_DEFAULT_AGENT_CONFIG)
         capabilities = LLMBuilder.detect_capabilities(llm_config)
         user_message = await self._load_user_message(db, message)
-        history_messages = await self._load_history_messages(db, session.id, message.sequence)
+        history_messages = await self._load_history_messages(
+            db, session.id, message.sequence
+        )
         attachments = await self._load_attachment_contexts(db, message)
 
         sandbox_manager = SandboxSessionManager(db=db, storage=self._storage)
@@ -256,18 +387,24 @@ class WorkflowWorker:
                     message.id,
                 )
             except Exception:
-                logger.exception("failed to save sandbox snapshot for message %s", message.id)
+                logger.exception(
+                    "failed to save sandbox snapshot for message %s", message.id
+                )
 
         sandbox_attachments = (
-            await db.execute(
-                select(AttachmentModel)
-                .where(
-                    AttachmentModel.message_id == message.id,
-                    AttachmentModel.source == "sandbox",
+            (
+                await db.execute(
+                    select(AttachmentModel)
+                    .where(
+                        AttachmentModel.message_id == message.id,
+                        AttachmentModel.source == "sandbox",
+                    )
+                    .order_by(AttachmentModel.created_at)
                 )
-                .order_by(AttachmentModel.created_at)
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         if sandbox_attachments:
             await publisher.publish(
                 {
@@ -322,15 +459,19 @@ class WorkflowWorker:
         before_sequence: int,
     ) -> list[BaseMessage]:
         rows = (
-            await db.execute(
-                select(MessageModel)
-                .where(
-                    MessageModel.session_id == session_id,
-                    MessageModel.sequence < before_sequence,
+            (
+                await db.execute(
+                    select(MessageModel)
+                    .where(
+                        MessageModel.session_id == session_id,
+                        MessageModel.sequence < before_sequence,
+                    )
+                    .order_by(MessageModel.sequence)
                 )
-                .order_by(MessageModel.sequence)
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         messages: list[BaseMessage] = []
         for row in rows:
             if not row.content:
@@ -353,12 +494,16 @@ class WorkflowWorker:
             message_ids.append(assistant_message.reply_to_message_id)
 
         attachments = (
-            await db.execute(
-                select(AttachmentModel)
-                .where(AttachmentModel.message_id.in_(message_ids))
-                .order_by(AttachmentModel.created_at)
+            (
+                await db.execute(
+                    select(AttachmentModel)
+                    .where(AttachmentModel.message_id.in_(message_ids))
+                    .order_by(AttachmentModel.created_at)
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
 
         return [
             AttachmentContext(
@@ -386,7 +531,9 @@ class WorkflowWorker:
         job.error = error
         await db.commit()
 
-    async def _mark_job_cancelled(self, db: AsyncSession, job: WorkflowJobModel) -> None:
+    async def _mark_job_cancelled(
+        self, db: AsyncSession, job: WorkflowJobModel
+    ) -> None:
         job.status = "cancelled"
         job.finished_at = datetime.now(UTC)
         await db.commit()
@@ -396,6 +543,7 @@ async def workflow_worker_loop() -> None:
     settings = get_settings()
     worker = WorkflowWorker(
         get_postgres().session_factory,
+        concurrency=settings.workflow_worker_concurrency,
         idle_scan_interval=settings.workflow_worker_idle_scan_interval,
         recovery_scan_on_start=settings.workflow_worker_recovery_scan_on_start,
     )

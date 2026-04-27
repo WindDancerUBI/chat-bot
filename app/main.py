@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 import logging
+import os
 from typing import Any
 from fastapi import FastAPI
 import asyncio
@@ -11,6 +12,8 @@ from app.lib.logger.setup_logger import setup_logger
 from app.lib.storage.postgres import get_postgres
 from app.lib.storage.redis import get_redis
 from app.router.router import openapi_tags, api_router
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 
 # 加载配置信息
 settings = get_settings()
@@ -34,7 +37,7 @@ async def lifespan(app: FastAPI):
     await get_postgres().init()
     await get_redis().init()
 
-    if settings.workflow_worker_enabled:
+    if settings.workflow_worker_enabled and settings.workflow_worker_run_in_api:
         from app.worker.workflow_worker import workflow_worker_loop
 
         workflow_worker_task = asyncio.create_task(
@@ -42,6 +45,8 @@ async def lifespan(app: FastAPI):
             name="workflow-worker",
         )
         logger.info("Workflow Worker 已启动")
+    elif settings.workflow_worker_enabled:
+        logger.info("Workflow Worker 已启用，等待独立进程启动")
 
     try:
         # lifespan分界点
@@ -113,7 +118,9 @@ def _patch_upload_files_schema(openapi_schema: dict[str, Any]) -> None:
         return
 
     schema_name = schema_ref.rsplit("/", maxsplit=1)[-1]
-    body_schema = openapi_schema.get("components", {}).get("schemas", {}).get(schema_name)
+    body_schema = (
+        openapi_schema.get("components", {}).get("schemas", {}).get(schema_name)
+    )
     if not isinstance(body_schema, dict):
         return
 
@@ -151,22 +158,35 @@ def custom_openapi() -> dict[str, Any]:
 
 app.openapi = custom_openapi
 
+# 挂载静态文件目录
+frontend_dist_dir = os.path.join(os.path.dirname(__file__), "../static")
+app.mount("/static", StaticFiles(directory=frontend_dist_dir), name="static")
+
 
 # 处理根路径请求，返回 index.html
-# @app.get("/")
-# async def serve_frontend():
-#     return FileResponse(os.path.join(frontend_dist_dir, "index.html"))
+@app.get("/")
+async def serve_frontend():
+    return FileResponse(os.path.join(frontend_dist_dir, "index.html"))
 
 
+# # 可选：处理其他路由回退到 index.html（适用于 SPA）
 # @app.get("/{full_path:path}")
 # async def serve_spa(full_path: str):
-#     # 先尝试返回静态文件
 #     file_path = os.path.join(frontend_dist_dir, full_path)
 #     if os.path.exists(file_path) and not os.path.isdir(file_path):
 #         return FileResponse(file_path)
-#     # 如果是目录，尝试返回该目录下的 index.html
-#     index_path = os.path.join(frontend_dist_dir, full_path, "index.html")
-#     if os.path.exists(index_path):
-#         return FileResponse(index_path)
-#     # 兜底返回首页
 #     return FileResponse(os.path.join(frontend_dist_dir, "index.html"))
+
+
+@app.get("/{full_path:path}")
+async def serve_spa(full_path: str):
+    # 先尝试返回静态文件
+    file_path = os.path.join(frontend_dist_dir, full_path)
+    if os.path.exists(file_path) and not os.path.isdir(file_path):
+        return FileResponse(file_path)
+    # 如果是目录，尝试返回该目录下的 index.html
+    index_path = os.path.join(frontend_dist_dir, full_path, "index.html")
+    if os.path.exists(index_path):
+        return FileResponse(index_path)
+    # 兜底返回首页
+    return FileResponse(os.path.join(frontend_dist_dir, "index.html"))

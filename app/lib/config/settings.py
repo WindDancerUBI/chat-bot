@@ -52,7 +52,10 @@ class Settings(BaseSettings):
 
     # Workflow Worker
     workflow_worker_enabled: bool = True
+    # 是否在 API 进程内嵌运行 worker。建议开发/生产都使用独立 worker 进程。
+    workflow_worker_run_in_api: bool = True
     workflow_worker_recovery_scan_on_start: bool = True
+    workflow_worker_concurrency: int = 3
     # 0 表示空闲时不做兜底扫描，适合 Neon 这类按资源计费/可休眠的数据库。
     workflow_worker_idle_scan_interval: float = 0.0
 
